@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
@@ -12,7 +12,7 @@ using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
-[assembly:AssemblyVersion("0.3.0.0")]
+[assembly:AssemblyVersion("0.3.1.0")]
 
 static class Updates
 {
@@ -35,13 +35,18 @@ static class Updates
         public Asset[] assets {get;set;}
         [ScriptIgnore] public Asset File;
     }
+    static bool IsNewer(string tag)
+    {
+        Version version;
+        if(!Regex.IsMatch(tag??"",@"^v[0-9]+\.[0-9]+\.[0-9]+\z") || !Version.TryParse(tag.Substring(1)+".0",out version))
+            throw new InvalidDataException("无法识别正式版信息。");
+        return version>Current;
+    }
     internal static Release Parse(string json)
     {
         var r=new JavaScriptSerializer().Deserialize<Release>(json);
-        Version version;
-        if(r==null || r.draft!=false || r.prerelease!=false || !Regex.IsMatch(r.tag_name??"",@"^v\d+\.\d+\.\d+\z") ||
-            !Version.TryParse(r.tag_name.Substring(1)+".0",out version)) throw new InvalidDataException("无法识别正式版信息。");
-        if(version<=Current) return null;
+        if(r==null || r.draft!=false || r.prerelease!=false) throw new InvalidDataException("无法识别正式版信息。");
+        if(!IsNewer(r.tag_name)) return null;
         r.File=null;
         foreach(var a in r.assets??new Asset[0]) {
             if(a.name!="Memo.exe" && a.name!="Memo-"+r.tag_name+"-win-x64.exe") continue;
@@ -76,9 +81,23 @@ static class Updates
     }
     internal static async Task<Release> Check(CancellationToken token)
     {
-        using(var client=Client()) using(var response=await client.GetAsync(Latest,token)) {
+        using(var client=Client()) return await Check(client,token);
+    }
+    internal static async Task<Release> Check(HttpClient client,CancellationToken token)
+    {
+        using(var response=await client.GetAsync(Latest,token)) {
             int code=(int)response.StatusCode;
-            if(code==403 || code==429) throw new IOException("GitHub 暂时限制访问，请稍后重试。");
+            if(code==403 || code==429) {
+                // 发布页只用于判断版本，不用未经校验的附件自动安装。
+                using(var page=await client.GetAsync(Releases+"latest",HttpCompletionOption.ResponseHeadersRead,token)) {
+                    const string prefix=Releases+"tag/";
+                    var location=page.Headers.Location;
+                    if((int)page.StatusCode!=302 || location==null || !location.OriginalString.StartsWith(prefix,StringComparison.Ordinal))
+                        throw new InvalidDataException("暂时无法确认最新版本，请稍后重试或前往发布页查看。");
+                    string tag=location.OriginalString.Substring(prefix.Length);
+                    return IsNewer(tag) ? new Release { tag_name=tag }:null;
+                }
+            }
             response.EnsureSuccessStatusCode();
             return Parse(await response.Content.ReadAsStringAsync());
         }
@@ -148,6 +167,10 @@ partial class Memo
                                 if(release==null) {
                                     status.Text="当前已是最新正式版  ·  "+Updates.Label; notes.Text="无需更新。";
                                     notes.ScrollBars=ScrollBars.None; action.Visible=false; cancel.Left=302; cancel.Text="知道了";
+                                } else if(release.File==null) {
+                                    status.Text="发现新版本  ·  "+release.tag_name;
+                                    notes.Text="暂时无法获取附件校验信息。可前往发布页手动下载，或稍后再试自动更新。";
+                                    manual=true; action.Text="手动下载"; cancel.Text="关闭";
                                 } else {
                                     status.Text=Updates.Label+"   →   "+release.tag_name+"     "+(release.File.size/1024.0).ToString("0.#")+" KB";
                                     string body=(release.body??"").Replace("\r\n","\n");

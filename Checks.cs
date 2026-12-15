@@ -3,6 +3,9 @@ using System.IO;
 using System.Drawing;
 using System.Diagnostics;
 using System.Windows.Forms;
+using System.Net.Http;
+using System.Threading;
+using System.Threading.Tasks;
 class Checks
 {
     static void Assert(bool ok) { if(!ok) throw new Exception("check failed"); }
@@ -113,8 +116,38 @@ class Checks
         f.Hide(); f.tray.ContextMenuStrip.Items["exit"].PerformClick(); Assert(f.IsDisposed && badge.IsDisposed);
         Console.WriteLine("Edge, drag, restore, draft, maximize prevention and tray menu checks passed");
     }
+    sealed class LimitedApi : HttpMessageHandler
+    {
+        internal int Code=403, Calls;
+        internal string Location=Updates.Releases+"tag/"+Updates.Label;
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            if(++Calls==1) {
+                Assert(request.RequestUri.Host=="api.github.com");
+                var limited=new HttpResponseMessage((System.Net.HttpStatusCode)Code);
+                limited.Headers.Add("X-RateLimit-Remaining","0");
+                return Task.FromResult(limited);
+            }
+            Assert(Calls==2 && request.RequestUri.AbsoluteUri==Updates.Releases+"latest");
+            var redirect=new HttpResponseMessage(System.Net.HttpStatusCode.Found);
+            if(Location!=null) redirect.Headers.Location=new Uri(Location);
+            return Task.FromResult(redirect);
+        }
+        internal Updates.Release Run()
+        {
+            using(var client=new HttpClient(this)) return Updates.Check(client,CancellationToken.None).GetAwaiter().GetResult();
+        }
+    }
     static void CheckUpdates()
     {
+        var limited=new LimitedApi();
+        Assert(limited.Run()==null && limited.Calls==2);
+        var newer=new LimitedApi { Code=429, Location=Updates.Releases+"tag/v0.10.0" }.Run();
+        Assert(newer.tag_name=="v0.10.0" && newer.File==null);
+        foreach(string location in new[]{null,"https://github.com/other/memo/releases/tag/v0.3.0",Updates.Releases+"tag/v0.10.0-beta"}) {
+            try { new LimitedApi { Location=location }.Run(); throw new Exception("Invalid redirect accepted"); } catch(InvalidDataException) {}
+        }
         const string json=@"{""tag_name"":""v0.10.0"",""draft"":false,""prerelease"":false,""assets"":[{""name"":""Memo.exe"",""state"":""uploaded"",""size"":123,""digest"":""sha256:HASH"",""browser_download_url"":""https://github.com/delis328/memo/releases/download/v0.10.0/Memo.exe""}]}";
         string valid=json.Replace("HASH",new string('a',64));
         Assert(Updates.Parse(valid).File.name=="Memo.exe");
