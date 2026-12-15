@@ -1,0 +1,7 @@
+*.exe
+*.pdb
+*.db
+*.db-*
+/.taste-skill/
+/preview*.png
+/history.png
