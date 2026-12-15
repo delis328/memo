@@ -27,19 +27,31 @@ partial class Memo : Sheet
     const AnchorStyles RightTop = AnchorStyles.Right | AnchorStyles.Top;
     const AnchorStyles Wide = RightTop | AnchorStyles.Left;
 
-    [STAThread] static void Main()
+    [STAThread] static void Main(string[] args)
     {
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
+        if(args.Length>0 && args[0]=="--apply") { Installer.Apply(args); return; }
+        Guid token;
+        bool resume=args.Length==2 && Guid.TryParseExact(args[1],"N",out token);
+        bool updated=resume && args[0]=="--updated";
+        bool restored=resume && args[0]=="--restored";
+        if(!updated && !restored && Installer.Installing()) return;
         bool first;
         using (var guard = new Mutex(true, @"Local\DailyMemo_B41A4", out first)) {
             if (!first) { Ui.Prompt(null,"日笺已打开","请点击任务栏、托盘或桌面上的日笺图标。"); return; }
             try {
-                string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DailyMemo");
+                string dir=Installer.DataDir;
                 Directory.CreateDirectory(dir);
                 using (var db = new Store(Path.Combine(dir,"memo.db")))
-                using (var window = new Memo(db,dir,Environment.GetFolderPath(Environment.SpecialFolder.Startup))) Application.Run(window);
-            } catch (Exception ex) { Ui.Prompt(null,"运行失败",ex.Message); }
+                using (var window = new Memo(db,dir,Environment.GetFolderPath(Environment.SpecialFolder.Startup))) {
+                    if(updated || restored) window.Shown+=delegate {
+                        Installer.Ready(args[1],updated);
+                        if(restored) Ui.Prompt(window,"更新未完成","已重新打开旧版本。请稍后重试，或手动下载新版。");
+                    };
+                    Application.Run(window);
+                }
+            } catch (Exception ex) { if(!updated) Ui.Prompt(null,"运行失败",ex.Message); }
         }
     }
     Label Caption(string text, int x, int y, int w, int h)

@@ -177,6 +177,7 @@ partial class Memo
             exitChoice.Checked=action=="exit"; trayChoice.Checked=action=="tray";
         }
         trayMenu.Items.Add(new ToolStripSeparator());
+        trayMenu.Items.Add("检查更新    "+Updates.Label,null,delegate { CheckUpdates(); }).Name="updates";
         trayMenu.Items.Add("退出日笺",null,delegate { if(Enabled) Close(); }).Name="exit";
         tray.Icon=Icon; tray.ContextMenuStrip=trayMenu;
         tray.MouseClick+=delegate(object s,MouseEventArgs e) { if(e.Button==MouseButtons.Left) RestoreSheet(); };

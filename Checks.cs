@@ -95,6 +95,7 @@ class Checks
         foreach(Control c in f.Controls) if(c.AccessibleName=="最小化到托盘") ((Button)c).PerformClick();
         Assert(!f.Visible); f.RestoreSheet(); Assert(f.Visible);
         var menu=f.tray.ContextMenuStrip.Items;
+        Assert(menu["updates"].Text.Contains(Updates.Label));
         Assert(f.TopMost && ((ToolStripMenuItem)menu["pin"]).Checked); menu["pin"].PerformClick(); Assert(!f.TopMost && pin.AccessibleName=="窗口置顶");
         Assert(f.tray.Visible && f.tray.Icon!=null);
         Assert(!f.MaximizeBox);
@@ -112,9 +113,28 @@ class Checks
         f.Hide(); f.tray.ContextMenuStrip.Items["exit"].PerformClick(); Assert(f.IsDisposed && badge.IsDisposed);
         Console.WriteLine("Edge, drag, restore, draft, maximize prevention and tray menu checks passed");
     }
+    static void CheckUpdates()
+    {
+        const string json=@"{""tag_name"":""v0.10.0"",""draft"":false,""prerelease"":false,""assets"":[{""name"":""Memo.exe"",""state"":""uploaded"",""size"":123,""digest"":""sha256:HASH"",""browser_download_url"":""https://github.com/delis328/memo/releases/download/v0.10.0/Memo.exe""}]}";
+        string valid=json.Replace("HASH",new string('a',64));
+        Assert(Updates.Parse(valid).File.name=="Memo.exe");
+        Assert(Updates.Parse(valid.Replace("v0.10.0",Updates.Label))==null);
+        Assert(Updates.Parse(valid.Replace("v0.10.0","v0.2.0"))==null);
+        foreach(string bad in new[]{json,valid.Replace("false","true"),valid.Replace("github.com","example.org"),
+            valid.Replace("Memo.exe","Other.exe"),valid.Replace("v0.10.0","v0.10.0-beta"),valid.Replace("123","0")}) {
+            try { Updates.Parse(bad); throw new Exception("Invalid release accepted"); } catch(InvalidDataException) {}
+        }
+        string path=Application.ExecutablePath;
+        long size=new FileInfo(path).Length;
+        foreach(string hash in new[]{"invalid",Updates.Hash(path)}) {
+            try { Updates.Verify(path,"v0.10.0",hash,size); throw new Exception("Invalid executable accepted"); } catch(InvalidDataException) {}
+        }
+        Console.WriteLine("Release metadata, downgrade and integrity checks passed");
+    }
     [STAThread] static void Main()
     {
         Application.EnableVisualStyles();
+        CheckUpdates();
         string path=Path.GetTempFileName(), day=DateTime.Today.ToString("yyyy-MM-dd");
         string dir=Directory.CreateDirectory(path+"-settings").FullName;
         try {
