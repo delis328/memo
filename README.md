@@ -6,6 +6,10 @@
 - 保存跨日期的多行备忘，按历史日期回看任务和备忘。
 - 按 `Ctrl + F` 搜索全部记录，回车执行，按 `Esc` 退出搜索。
 
+## 下载
+
+前往 [GitHub Releases 下载最新版](https://github.com/delis328/memo/releases/latest)，在 Assets 中选择 Windows x64 的 `.exe` 文件，下载后双击运行，无需安装。
+
 ## 构建与运行
 
 在 Windows 10 x64 上使用 PowerShell 进入项目目录，确保系统提供 .NET Framework 4.x 的 64 位 C# 编译器及 `winsqlite3.dll`。
