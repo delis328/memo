@@ -3,6 +3,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Threading;
 using System.Windows.Forms;
 
@@ -14,14 +15,47 @@ partial class Memo : Sheet
     readonly Label title, count, empty, box;
     readonly Button prev, next, today, search, submit, older, newer;
     readonly TextBox input = new TextBox();
-    int dragFrom=-1,dragTo=-1;
+    readonly DateWheel year=new DateWheel("year","年",262,70), month=new DateWheel("month","月",336,51), dayWheel=new DateWheel("day","日",391,51);
+    System.Collections.Generic.List<DateTime> historyDays;
+    readonly System.Windows.Forms.Timer hold=new System.Windows.Forms.Timer { Interval=350 };
+    int pressed=-1,dragFrom=-1,dragTo=-1;
     bool Sortable { get { return !searching && tab!=2; } }
-    readonly ListBox list = new ListBox();
+    readonly RowList list = new RowList();
+    sealed class RowList : ListBox
+    {
+        internal int HotRow=-1;
+        internal void Highlight(int index)
+        {
+            if(index==HotRow) return;
+            if((HotRow<0 || index<0) && SelectedIndex>=0 && SelectedIndex!=HotRow && SelectedIndex!=index)
+                Invalidate(GetItemRectangle(SelectedIndex));
+            if(HotRow>=0) Invalidate(GetItemRectangle(HotRow));
+            HotRow=index;
+            if(index>=0) Invalidate(GetItemRectangle(index));
+        }
+        internal int RowAt(Point p)
+        {
+            int i=IndexFromPoint(p);
+            if(i<0) return -1;
+            var bounds=GetItemRectangle(i);
+            return bounds.Contains(p) && p.Y>=bounds.Bottom-54 ? i:-1;
+        }
+        protected override void WndProc(ref Message m)
+        {
+            // The native list selects the nearest item even below the last row.
+            if((m.Msg==0x201 || m.Msg==0x203) && RowAt(new Point(unchecked((int)m.LParam.ToInt64())))<0) return;
+            base.WndProc(ref m);
+            if(m.Msg==0x115 || m.Msg==0x20a) { // WM_VSCROLL, WM_MOUSEWHEEL
+                var p=PointToClient(MousePosition);
+                Highlight(ClientRectangle.Contains(p) ? RowAt(p):-1);
+            }
+        }
+    }
     readonly Font bold, crossed;
     readonly System.Windows.Forms.Timer midnight=new System.Windows.Forms.Timer();
     DateTime date = DateTime.Today, currentDay=DateTime.Today;
     int tab, page;
-    string query = "", draft = "";
+    string query = "", expandedDay;
     bool searching;
     string Day { get { return date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture); } }
     const AnchorStyles RightTop = AnchorStyles.Right | AnchorStyles.Top;
@@ -65,6 +99,14 @@ partial class Memo : Sheet
         if (right) b.Anchor=RightTop;
         b.Click += delegate { click(); }; Controls.Add(b); return b;
     }
+    void DrawDateArrow(object sender,PaintEventArgs e)
+    {
+        var button=(Button)sender;
+        int direction=button==prev ? -1:1;
+        e.Graphics.SmoothingMode=SmoothingMode.AntiAlias;
+        using(var pen=new Pen(button.Enabled ? Ui.Ink:Color.FromArgb(185,199,194),1.6f))
+            e.Graphics.DrawLines(pen,new[]{new Point(16-2*direction,12),new Point(16+3*direction,17),new Point(16-2*direction,22)});
+    }
     public Memo(Store db,string dataDir,string startupDir)
     {
         store=db; Text="日笺"; StartPosition=FormStartPosition.CenterScreen;
@@ -72,11 +114,13 @@ partial class Memo : Sheet
         ClientSize=new Size(464,616); MinimumSize=new Size(452,418);
         title=Caption("",22,16,272,42); title.Font=Ui.Heading; title.ForeColor=Ui.Ink;
         weekday=Caption("",160,21,80,36); weekday.BringToFront();
-        prev=Btn("‹",292,20,32,delegate { Navigate(0,date.AddDays(-1)); },true);
-        next=Btn("›",378,20,32,delegate { Navigate(0,date.AddDays(1)); },true);
-        prev.Font=next.Font=new Font("Segoe UI",16);
+        prev=Btn("",292,20,32,delegate { Navigate(0,date.AddDays(-1)); },true);
+        next=Btn("",378,20,32,delegate { Navigate(0,date.AddDays(1)); },true);
+        prev.Name="prev"; next.Name="next";
+        prev.Paint+=DrawDateArrow; next.Paint+=DrawDateArrow;
         today=Btn("今天",324,20,54,delegate { Navigate(0,DateTime.Today); },true);
         search=Btn("",410,20,34,SearchMode,true); prev.AccessibleName="前一天"; next.AccessibleName="后一天";
+        search.Name="search";
         search.Paint += delegate(object sender, PaintEventArgs e) {
             e.Graphics.SmoothingMode=SmoothingMode.AntiAlias;
             using(var pen=new Pen(Ui.Ink,2)) {
@@ -86,14 +130,26 @@ partial class Memo : Sheet
         };
         string[] names={"任务清单","备忘","历史"};
         for(int i=0;i<3;i++) {
-            int n=i; tabs[i]=Btn(names[i],22+i*80,70,76,delegate { Navigate(n, n==0 ? DateTime.Today : date); });
+            int n=i; tabs[i]=Btn(names[i],22+i*78,70,76,delegate { Navigate(n, n==0 ? DateTime.Today : date); });
         }
-        count=Caption("",272,70,168,34); count.Font=Ui.Small; count.Anchor=RightTop; count.TextAlign=ContentAlignment.MiddleRight;
+        count=Caption("",256,70,90,34); count.Font=Ui.Small; count.Anchor=RightTop; count.TextAlign=ContentAlignment.MiddleRight;
+        count.LocationChanged+=delegate {
+            int slot=(count.Left-tabs[0].Left)/tabs.Length;
+            for(int i=0;i<tabs.Length;i++) tabs[i].SetBounds(tabs[0].Left+i*slot,tabs[0].Top,slot-2,tabs[0].Height);
+        };
+        Controls.AddRange(new Control[]{year,month,dayWheel});
+        year.Changed=month.Changed=dayWheel.Changed=LocateHistory;
         box=Caption("",22,122,328,44); box.Anchor=Wide;
-        input.Name="entry"; input.BorderStyle=BorderStyle.None; input.ForeColor=Ui.Ink; input.MaxLength=500;
+        input.Name="entry"; input.AccessibleName="搜索任务和备忘"; input.BorderStyle=BorderStyle.None; input.ForeColor=Ui.Ink; input.MaxLength=500;
+        input.ImeMode=ImeMode.NoControl; // Do not inherit ImeMode.Disable from the surrounding Label.
         input.SetBounds(16,12,296,24); input.Anchor=Wide; Ui.Field(box,input);
+        input.TextChanged+=delegate {
+            if(searching && query.Length>0 && String.IsNullOrWhiteSpace(input.Text)) {
+                query=""; page=0; LoadRows();
+            }
+        };
         input.KeyDown += delegate(object s,KeyEventArgs e) { if(e.KeyCode==Keys.Enter) { e.SuppressKeyPress=true; Submit(); } };
-        submit=Ui.ActionButton("添加",358,122,84,true); submit.Anchor=RightTop; submit.Height=44;
+        submit=Ui.ActionButton("添加任务",358,70,84,true); submit.Anchor=RightTop;
         submit.Click+=delegate { Submit(); }; Controls.Add(submit);
         list.SetBounds(22,181,420,349); list.Anchor=Wide|AnchorStyles.Bottom; list.IntegralHeight=false;
         list.BorderStyle=BorderStyle.None; list.DrawMode=DrawMode.OwnerDrawVariable;
@@ -101,13 +157,36 @@ partial class Memo : Sheet
             e.ItemHeight=54+(e.Index>=0 && ((Entry)list.Items[e.Index]).Divider!=null ? 28:0);
         };
         list.DrawItem+=DrawRow; list.MouseClick+=RowClick;
+        list.MouseLeave+=delegate { list.Highlight(-1); };
+        Entry rightPressed=null;
         list.MouseDown+=delegate(object sender,MouseEventArgs e) {
-            if(e.Button==MouseButtons.Left && OnGrip(e.Location)) {
-                dragFrom=list.IndexFromPoint(e.Location); list.Capture=true;
+            rightPressed=null;
+            if(e.Button==MouseButtons.Right && dragFrom<0 && !hold.Enabled) {
+                int i=list.RowAt(e.Location);
+                if(i>=0) rightPressed=(Entry)list.Items[i];
             }
+            if(e.Button!=MouseButtons.Left) return;
+            pressed=list.RowAt(e.Location);
+            if(Sortable && pressed>=0) hold.Start();
+        };
+        hold.Tick+=delegate {
+            hold.Stop();
+            if(pressed<0 || !list.Capture) return;
+            dragFrom=pressed; list.Highlight(dragFrom); list.Cursor=Cursors.SizeNS;
+        };
+        list.MouseCaptureChanged+=delegate {
+            if(list.Capture) return;
+            hold.Stop();
+            // Normal release also loses capture just before MouseUp commits the move.
+            if(dragFrom>=0) list.BeginInvoke(new Action(delegate { if(!list.Capture) EndDrag(); }));
         };
         list.MouseMove+=delegate(object sender,MouseEventArgs e) {
-            if(dragFrom<0) { list.Cursor=OnGrip(e.Location) ? Cursors.SizeNS:Cursors.Default; return; }
+            if(dragFrom<0) {
+                int row=list.RowAt(e.Location);
+                if(pressed>=0 && row!=pressed) { hold.Stop(); pressed=-1; }
+                list.Highlight(row);
+                return;
+            }
             if(!list.Capture) { EndDrag(); return; }
             if(e.Y<10 && list.TopIndex>0) list.TopIndex--;
             if(e.Y>list.ClientSize.Height-10 && list.TopIndex+1<list.Items.Count) list.TopIndex++;
@@ -116,10 +195,15 @@ partial class Memo : Sheet
             if(target!=dragTo) { dragTo=target; list.Invalidate(); }
         };
         list.MouseUp+=delegate(object sender,MouseEventArgs e) {
-            if(dragFrom<0) return;
-            int from=dragFrom,to=DropTarget(e.Location);
+            if(e.Button==MouseButtons.Right && rightPressed!=null) {
+                int i=list.RowAt(e.Location);
+                if(i>=0 && list.Items[i]==rightPressed && rightPressed.Id!="") OpenRow(i,true,false);
+                rightPressed=null;
+            }
+            if(e.Button!=MouseButtons.Left) return;
+            int from=dragFrom,to=from<0 ? -1:DropTarget(e.Location);
             EndDrag();
-            if(e.Button!=MouseButtons.Left || to<0 || to==from) return;
+            if(to<0 || to==from) return;
             try {
                 var rows=new Entry[list.Items.Count]; list.Items.CopyTo(rows,0);
                 store.Move(rows,from,to); LoadRows(list.TopIndex,to);
@@ -137,7 +221,7 @@ partial class Memo : Sheet
         InitWindow(dataDir,startupDir);
         midnight.Tick+=delegate { CheckDate(); };
         Activated+=delegate { CheckDate(); };
-        Shown+=delegate { input.Focus(); }; LoadRows(); CheckDate();
+        LoadRows(); CheckDate();
     }
     void CheckDate()
     {
@@ -149,13 +233,13 @@ partial class Memo : Sheet
     internal void AdvanceDate(DateTime day)
     {
         if(day==currentDay) return;
-        if(tab==0 && date==currentDay) date=day;
+        if(tab==0 && (date==currentDay || date>day)) date=day;
         currentDay=day;
         if(tab==0 && !searching) LoadRows();
     }
     protected override void Dispose(bool disposing)
     {
-        if(disposing) { midnight.Dispose(); tray.Dispose(); if(badge!=null) badge.Dispose(); trayMenu.Dispose(); bold.Dispose(); crossed.Dispose(); }
+        if(disposing) { hold.Dispose(); midnight.Dispose(); tray.Dispose(); if(badge!=null) badge.Dispose(); trayMenu.Dispose(); bold.Dispose(); crossed.Dispose(); }
         base.Dispose(disposing);
     }
     protected override bool ProcessCmdKey(ref Message msg,Keys key)
@@ -166,35 +250,115 @@ partial class Memo : Sheet
     }
     void Navigate(int target,DateTime d)
     {
-        if(searching) { searching=false; input.Text=draft; }
-        tab=target; date=d; page=0; query=""; LoadRows(); if(input.Visible) input.Focus();
+        if(searching) { searching=false; input.Clear(); }
+        expandedDay=null; tab=target; date=target==0 && d>currentDay ? currentDay:d; page=0; query=""; LoadRows();
     }
     void SearchMode()
     {
         if(searching) { Navigate(tab,date); return; }
-        draft=input.Text; input.Clear(); searching=true; page=0; LoadRows(); input.Focus();
+        searching=true; page=0; LoadRows(); input.Focus();
     }
     void Submit()
     {
         CheckDate();
-        if(!searching && tab>=2) { Navigate(tab==2 ? 0:2,DateTime.Today); return; }
-        string value=input.Text.Trim();
-        if(searching) { query=value; page=0; }
-        else if(tab==1) {
-            if(!Editor(null,value)) return;
-            input.Clear(); page=0;
-        } else {
-            if(value.Length==0) { input.Focus(); return; }
-            try { store.Add(Day,false,value); } catch(Exception ex) { Error(ex); return; }
-            input.Clear();
+        if(!searching && tab==2) return;
+        if(searching) query=input.Text.Trim();
+        else if(!Editor(null)) return;
+        page=0; LoadRows();
+        if(searching) input.Focus();
+    }
+    sealed class DateWheel : Control
+    {
+        const int Step=22;
+        int[] options;
+        int index,delta,anchor;
+        bool moved;
+        internal Action<DateWheel> Changed;
+        internal int Value { get { return options[index]; } }
+        internal DateWheel(string name,string unit,int left,int width)
+        {
+            Name=name; AccessibleName=unit; AccessibleRole=AccessibleRole.SpinButton;
+            DoubleBuffered=true; Cursor=Cursors.Hand;
+            SetBounds(left,70,width,34); Anchor=RightTop; Visible=false;
         }
-        LoadRows(); input.Focus();
+        internal void SetOptions(System.Collections.Generic.IEnumerable<int> source,int preferred)
+        {
+            options=source.Distinct().OrderBy(n=>n).ToArray();
+            index=0; delta=0;
+            for(int i=1;i<options.Length;i++)
+                if(Math.Abs(options[i]-preferred)<Math.Abs(Value-preferred)) index=i;
+            Text=Value.ToString(); Invalidate();
+        }
+        void MoveBy(int steps)
+        {
+            int next=Math.Max(0,Math.Min(options.Length-1,index+steps));
+            if(next==index) return;
+            index=next; Text=Value.ToString(); Invalidate();
+            Changed(this);
+        }
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            delta+=e.Delta;
+            MoveBy(-delta/SystemInformation.MouseWheelScrollDelta);
+            delta%=SystemInformation.MouseWheelScrollDelta;
+        }
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            if(e.Button!=MouseButtons.Left) return;
+            Focus(); anchor=e.Y; moved=false; Capture=true;
+        }
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            if(!Capture || e.Button!=MouseButtons.Left) return;
+            int steps=(anchor-e.Y)/Step;
+            if(steps!=0) { moved=true; anchor-=steps*Step; MoveBy(steps); }
+        }
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            if(e.Button==MouseButtons.Left && !moved && ClientRectangle.Contains(e.Location)) {
+                if(options.Length>1 && e.X>=Width-18) MoveBy(e.Y<Height/2 ? -1:1);
+                else Changed(this);
+            }
+            Capture=false;
+        }
+        protected override bool ProcessCmdKey(ref Message msg,Keys key)
+        {
+            if(key==Keys.Up || key==Keys.Down) { MoveBy(key==Keys.Up ? -1:1); return true; }
+            return base.ProcessCmdKey(ref msg,key);
+        }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g=e.Graphics;
+            g.SmoothingMode=SmoothingMode.AntiAlias;
+            using(var path=Outline(Width-1,Height-1,20)) using(var fill=new SolidBrush(Ui.Leaf)) g.FillPath(fill,path);
+            TextRenderer.DrawText(g,Text+AccessibleName,Ui.Small,new Rectangle(2,0,Width-(options.Length==1 ? 4:17),Height),Ui.Accent,
+                TextFormatFlags.HorizontalCenter|TextFormatFlags.VerticalCenter|TextFormatFlags.NoPadding);
+            int x=Width-10;
+            using(var pen=new Pen(Ui.Accent,1.4f)) {
+                if(index>0) g.DrawLines(pen,new[]{new Point(x-3,13),new Point(x,10),new Point(x+3,13)});
+                if(index+1<options.Length) g.DrawLines(pen,new[]{new Point(x-3,21),new Point(x,24),new Point(x+3,21)});
+            }
+        }
+    }
+    void SetHistoryDate(int y,int m,int d)
+    {
+        year.SetOptions(historyDays.Select(item=>item.Year),y);
+        month.SetOptions(historyDays.Where(item=>item.Year==year.Value).Select(item=>item.Month),m);
+        dayWheel.SetOptions(historyDays.Where(item=>item.Year==year.Value && item.Month==month.Value).Select(item=>item.Day),d);
+    }
+    void LocateHistory(DateWheel source)
+    {
+        if(source!=dayWheel) SetHistoryDate(year.Value,month.Value,dayWheel.Value);
+        var selected=new DateTime(year.Value,month.Value,dayWheel.Value);
+        page=historyDays.IndexOf(selected)/Store.PageSize;
+        expandedDay=selected.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture);
+        LoadRows(0,-1,expandedDay);
     }
     void Error(Exception ex) { Ui.Prompt(Form.ActiveForm ?? this,"操作失败",ex.Message); }
-    void LoadRows(int top=0, int selected=-1)
+    void LoadRows(int top=0, int selected=-1,string focusDay=null)
     {
-        bool tasks=!searching && tab==0, history=!searching && tab>=2;
-        title.Text=searching ? "搜索记录" : tab==1 ? "全部备忘" : tab==2 ? "历史记录" : tab==3 ? Day : date.ToString(date.Year==DateTime.Today.Year ? "M月d日" : "yyyy年M月d日",CultureInfo.GetCultureInfo("zh-CN"));
+        bool tasks=!searching && tab==0, history=!searching && tab==2;
+        title.Text=searching ? "搜索记录" : tab==1 ? "全部备忘" : tab==2 ? "历史记录" : date.ToString(date.Year==DateTime.Today.Year ? "M月d日" : "yyyy年M月d日",CultureInfo.GetCultureInfo("zh-CN"));
         weekday.Visible=tasks;
         if(tasks) {
             weekday.Text=date.ToString("dddd",CultureInfo.GetCultureInfo("zh-CN"));
@@ -202,6 +366,7 @@ partial class Memo : Sheet
             weekday.Left=title.Right+2;
         }
         else title.Width=272;
+        prev.Enabled=date>DateTime.MinValue; next.Enabled=date<currentDay;
         today.Visible=next.Visible=prev.Visible=tasks; search.Invalidate();
         for(int i=0;i<3;i++) {
             bool active=!searching && i==Math.Min(tab,2);
@@ -209,22 +374,57 @@ partial class Memo : Sheet
             tabs[i].BackColor=active ? Ui.Leaf:Color.White;
         }
         search.AccessibleName=searching ? "退出搜索":"搜索全部记录";
-        box.Visible=!history;
-        input.AccessibleName=searching ? "搜索任务和备忘" : tasks ? "输入一项任务" : "记下备忘内容";
-        submit.Top=history ? tabs[0].Top:box.Top;
-        submit.Height=history ? tabs[0].Height:box.Height;
+        submit.Visible=!history;
+        if(!history) {
+            year.Visible=month.Visible=dayWheel.Visible=false;
+            historyDays=null;
+        }
+        box.Visible=searching;
+        submit.Top=searching ? box.Top:tabs[0].Top;
+        submit.Height=searching ? box.Height:tabs[0].Height;
         count.Visible=tasks;
-        list.Top=history ? box.Top:box.Bottom+15;
-        submit.Text=searching ? "搜索" : tab==1 ? "写备忘" : tab==2 ? "今天" : tab==3 ? "返回" : "添加";
-        EndDrag();
+        list.Top=searching ? box.Bottom+15:box.Top;
+        empty.Top=list.Top+42;
+        submit.Text=searching ? "搜索" : tab==1 ? "写备忘" : "添加任务";
+        EndDrag(); list.Highlight(-1);
         list.BeginUpdate(); list.Items.Clear(); count.Text=""; older.Visible=newer.Visible=false;
         try {
+            if(searching && query.Length==0) {
+                list.Visible=empty.Visible=false;
+                return;
+            }
             var rows=store.Read(searching ? 4:tab,Day,query,page,currentDay.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture));
             if(rows.Count==0 && page>0) { page--; rows=store.Read(searching ? 4:tab,Day,query,page); }
             bool more=rows.Count>Store.PageSize && (searching || tab==1 || tab==2);
             if(more) rows.RemoveAt(Store.PageSize);
             newer.Visible=page>0; older.Visible=more;
             list.Height=(page>0 || more ? newer.Top-6:ClientSize.Height-18)-list.Top;
+            if(history) {
+                year.Visible=month.Visible=dayWheel.Visible=rows.Count>0;
+                if(rows.Count>0) {
+                    bool refresh=historyDays==null;
+                    if(refresh) historyDays=page==0 && !more
+                        ? rows.ConvertAll(row=>DateTime.ParseExact(row.Day,"yyyy-MM-dd",CultureInfo.InvariantCulture))
+                        : store.HistoryDays();
+                    string target=focusDay ?? expandedDay;
+                    if(target==null || !rows.Exists(row=>row.Day==target)) target=rows[0].Day;
+                    var value=DateTime.ParseExact(target,"yyyy-MM-dd",CultureInfo.InvariantCulture);
+                    if(refresh || value.Year!=year.Value || value.Month!=month.Value || value.Day!=dayWheel.Value)
+                        SetHistoryDate(value.Year,value.Month,value.Day);
+                }
+                if(focusDay!=null) {
+                    int header=rows.FindIndex(r=>r.Day==focusDay);
+                    if(header>=0) {
+                        int offset=selected<0 ? 1:Math.Min(selected-top,Math.Max(0,list.ClientSize.Height/54-2));
+                        selected=header; top=Math.Max(0,header-offset);
+                    }
+                }
+                if(expandedDay!=null) {
+                    int header=rows.FindIndex(r=>r.Day==expandedDay);
+                    if(header<0) expandedDay=null;
+                    else rows.InsertRange(header+1,store.Read(3,expandedDay,"",0));
+                }
+            }
             int done=0;
             string previous=Day;
             foreach(var row in rows) {
@@ -247,8 +447,6 @@ partial class Memo : Sheet
         int age=(today-source).Days;
         return (age==1 ? "昨天" : age==2 ? "前天" : source.ToString("yyyy年M月d日",CultureInfo.InvariantCulture))+"遗留";
     }
-    static readonly PointF[] Star={new PointF(15,16),new PointF(18,23),new PointF(26,24),new PointF(20,29),
-        new PointF(22,37),new PointF(15,33),new PointF(8,37),new PointF(10,29),new PointF(4,24),new PointF(12,23)};
     void DrawRow(object sender,DrawItemEventArgs e)
     {
         if(e.Index<0) return;
@@ -260,96 +458,107 @@ partial class Memo : Sheet
             using(var pen=new Pen(Color.FromArgb(217,228,221))) g.DrawLine(pen,start,r.Top+14,r.Right-6,r.Top+14);
             r.Y+=28; r.Height-=28;
         }
-        using(var brush=new SolidBrush((e.State&DrawItemState.Selected)!=0 ? Ui.Paper:Color.White)) g.FillRectangle(brush,r);
-
-        bool group=row.Id=="", meta=searching || row.Note;
-        int x=group ? 4 : 36;
-        if(!group && !row.Note) {
-            g.SmoothingMode=SmoothingMode.AntiAlias;
-            var check=new Rectangle(5,r.Top+17,19,19);
-            if(row.Done) {
-                using(var brush=new SolidBrush(Ui.Accent)) g.FillEllipse(brush,check);
-                using(var pen=new Pen(Color.White,2)) g.DrawLines(pen,new[]{new Point(9,r.Top+26),new Point(13,r.Top+30),new Point(20,r.Top+22)});
-            } else using(var border=new Pen(Color.FromArgb(137,163,152),1.5f)) g.DrawEllipse(border,check);
-            g.SmoothingMode=SmoothingMode.None;
-        } else if(row.Note) {
-            var state=g.Save(); g.TranslateTransform(0,r.Top); g.SmoothingMode=SmoothingMode.AntiAlias;
-            if(row.Starred) using(var fill=new SolidBrush(Color.FromArgb(239,174,49))) g.FillPolygon(fill,Star);
-            using(var pen=new Pen(row.Starred ? Color.FromArgb(197,128,21):Ui.Muted,1.5f)) {
-                pen.LineJoin=LineJoin.Round; g.DrawPolygon(pen,Star);
-            }
+        bool group=row.Id=="", open=group && row.Day==expandedDay;
+        bool detail=tab==2 && !searching && !group;
+        bool selected=(e.State&DrawItemState.Selected)!=0 && list.HotRow<0 && !group;
+        using(var brush=new SolidBrush(selected ? Ui.Paper:Color.White)) g.FillRectangle(brush,r);
+        if(e.Index==list.HotRow || open) {
+            var state=g.Save(); g.TranslateTransform(r.X,r.Y); g.SmoothingMode=SmoothingMode.AntiAlias;
+            using(var path=Outline(r.Width-1,r.Height-1,20)) using(var brush=new SolidBrush(Ui.Leaf)) g.FillPath(brush,path);
             g.Restore(state);
         }
-        if(Sortable) {
-            using(var pen=new Pen(e.Index==dragFrom ? Ui.Accent:Color.FromArgb(143,160,153),1.5f)) {
-                for(int y=23;y<=31;y+=4) g.DrawLine(pen,r.Right-24,r.Top+y,r.Right-10,r.Top+y);
-            }
-            if(e.Index==dragTo && dragTo!=dragFrom) {
-                int y=dragTo>dragFrom ? r.Bottom-2:r.Top+1;
-                using(var pen=new Pen(Ui.Accent,2)) g.DrawLine(pen,4,y,r.Right-5,y);
-            }
-            r.Width-=32;
+
+        if(detail) { r.X+=16; r.Width-=16; }
+        bool meta=searching || row.Note;
+        int x=r.Left+(group ? 6 : row.Note ? 10:36);
+        if(!group && !row.Note) {
+            g.SmoothingMode=SmoothingMode.AntiAlias;
+            var check=new Rectangle(r.Left+5,r.Top+17,19,19);
+            if(row.Done) {
+                using(var brush=new SolidBrush(Ui.Accent)) g.FillEllipse(brush,check);
+                using(var pen=new Pen(Color.White,2)) g.DrawLines(pen,new[]{new Point(r.Left+9,r.Top+26),new Point(r.Left+13,r.Top+30),new Point(r.Left+20,r.Top+22)});
+            } else using(var border=new Pen(Color.FromArgb(137,163,152),1.5f)) g.DrawEllipse(border,check);
+            g.SmoothingMode=SmoothingMode.None;
+        } else if(row.Note && row.Starred) {
+            var state=g.Save(); g.TranslateTransform(r.Left+1,r.Top+2); g.SmoothingMode=SmoothingMode.AntiAlias;
+            using(var path=Outline(r.Width-3,r.Height-5,20)) using(var pen=new Pen(Color.FromArgb(111,170,154),1.5f))
+                g.DrawPath(pen,path);
+            g.Restore(state);
+        }
+        if(e.Index==dragTo && dragTo!=dragFrom) {
+            int y=dragTo>dragFrom ? r.Bottom-2:r.Top+1;
+            using(var pen=new Pen(Ui.Accent,2)) g.DrawLine(pen,4,y,r.Right-5,y);
         }
         const TextFormatFlags flags=TextFormatFlags.VerticalCenter|TextFormatFlags.SingleLine|TextFormatFlags.EndEllipsis|TextFormatFlags.NoPrefix;
-        TextRenderer.DrawText(g,group ? row.Day:row.Body.Replace("\r","").Replace('\n',' '),row.Done ? crossed:Font,new Rectangle(x,r.Top+(meta ? 4:0),r.Width-x-8,meta ? 25:54),row.Done ? Ui.Muted:Ui.Ink,flags);
-        if(meta) TextRenderer.DrawText(g,row.Day+(row.Note ? "   备忘":"   任务"),Ui.Small,new Rectangle(x,r.Top+28,r.Width-x,21),Ui.Muted,flags);
-        if(group) TextRenderer.DrawText(g,row.Body+"    ›",Font,new Rectangle(120,r.Top,r.Width-128,54),Ui.Muted,flags|TextFormatFlags.Right);
-    }
-    bool OnGrip(Point p)
-    {
-        int i=list.IndexFromPoint(p);
-        return Sortable && i>=0 && p.X>=list.ClientSize.Width-34 && p.Y>=list.GetItemRectangle(i).Bottom-54;
+        TextRenderer.DrawText(g,group ? row.Day:row.Body.Replace("\r","").Replace('\n',' '),open ? bold:row.Done ? crossed:Font,new Rectangle(x,r.Top+(meta ? 4:0),r.Right-x-8,meta ? 25:54),open ? Ui.Accent:row.Done ? Ui.Muted:Ui.Ink,flags);
+        if(meta) TextRenderer.DrawText(g,row.Day+(row.Note ? "   备忘":"   任务"),Ui.Small,new Rectangle(x,r.Top+28,r.Right-x,21),Ui.Muted,flags);
+        if(group) {
+            TextRenderer.DrawText(g,row.Body,Font,new Rectangle(120,r.Top,r.Width-152,54),Ui.Muted,flags|TextFormatFlags.Right);
+            var state=g.Save(); g.TranslateTransform(r.Right-16,r.Top+27); g.SmoothingMode=SmoothingMode.AntiAlias;
+            if(open) g.RotateTransform(90);
+            using(var pen=new Pen(open ? Ui.Accent:Ui.Muted,1.5f)) g.DrawLines(pen,new[]{new Point(-2,-4),new Point(2,0),new Point(-2,4)});
+            g.Restore(state);
+        }
     }
     int DropTarget(Point p)
     {
-        int i=list.IndexFromPoint(p);
-        if(i<0 || p.Y<list.GetItemRectangle(i).Bottom-54) return -1;
+        int i=list.RowAt(p);
+        if(i<0) return -1;
         var a=(Entry)list.Items[dragFrom]; var b=(Entry)list.Items[i];
         return a.Note==b.Note && (a.Note ? a.Starred==b.Starred:a.Day==b.Day) ? i:-1;
     }
     void EndDrag()
     {
+        hold.Stop(); pressed=-1;
         if(dragFrom<0) return;
+        list.Highlight(-1);
         dragFrom=dragTo=-1; list.Capture=false; list.Cursor=Cursors.Default; list.Invalidate();
     }
     void RowClick(object sender,MouseEventArgs e)
     {
-        int i=list.IndexFromPoint(e.Location);
-        if(dragFrom>=0 || OnGrip(e.Location) || e.Button!=MouseButtons.Left || i<0 || e.Y<list.GetItemRectangle(i).Bottom-54) return;
-        OpenRow(i,e.X<32,false);
+        if(e.Button!=MouseButtons.Left || dragFrom>=0 || pressed<0) return;
+        hold.Stop();
+        if(list.RowAt(e.Location)!=pressed) return;
+        var row=(Entry)list.Items[pressed];
+        OpenRow(pressed,!row.Note && e.X<(tab==2 && !searching ? 48:32),false);
     }
     void OpenRow(int i,bool toggle,bool delete)
     {
         if(i<0) return;
         Entry row=(Entry)list.Items[i]; int top=list.TopIndex;
-        if(row.Id=="") { Navigate(3,DateTime.ParseExact(row.Day,"yyyy-MM-dd",CultureInfo.InvariantCulture)); return; }
+        if(row.Id=="") {
+            if(delete) return;
+            expandedDay=expandedDay==row.Day ? null:row.Day;
+            LoadRows(top,i,row.Day); return;
+        }
         try {
             if(delete) { if(!Remove(row)) return; }
             else if(toggle) {
                 store.Toggle(row);
-                if(row.Note) { page=0; LoadRows(); return; }
+                if(row.Note && (tab!=2 || searching)) { page=0; LoadRows(); return; }
             }
-            else if(!Editor(row,row.Body)) return;
+            else if(!Editor(row)) return;
             LoadRows(top,i);
         } catch(Exception ex) { Error(ex); }
     }
     bool Remove(Entry row)
     {
         if(!Ui.Prompt(Form.ActiveForm ?? this,row.Note ? "删除这条备忘？":"删除这项任务？","删除后无法恢复。",true)) return false;
-        store.Delete(row); return true;
+        store.Delete(row); historyDays=null; return true;
     }
-    bool Editor(Entry row,string value)
+    bool Editor(Entry row)
     {
-        bool note=row==null || row.Note;
-        string heading=note ? (row==null ? "新建备忘":"编辑备忘") : "编辑任务";
+        bool note=row==null ? tab==1:row.Note;
+        string heading=(row==null ? "新建":"编辑")+(note ? "备忘":"任务");
+        string day=row!=null ? row.Day : note ? Store.Today:Day;
         using(var dialog=Ui.Dialog(heading,note ? 328:186)) {
-            var dateLabel=new Label { Text=row==null ? DateTime.Today.ToString("yyyy-MM-dd"):row.Day,
+            var dateLabel=new Label { Text=day,
                 ForeColor=Ui.Muted, Font=Ui.Small, TextAlign=ContentAlignment.MiddleRight };
             dateLabel.SetBounds(240,18,160,28); dialog.Controls.Add(dateLabel);
             var panel=new Panel();
             panel.SetBounds(24,62,376,dialog.ClientSize.Height-142); dialog.Controls.Add(panel);
             var text=new TextBox { Multiline=note,AcceptsReturn=note,ScrollBars=note ? ScrollBars.Vertical:ScrollBars.None,
-                Text=value,MaxLength=note ? 32000:500,BorderStyle=BorderStyle.None,ForeColor=Ui.Ink,AccessibleName=heading };
+                Text=row==null ? "":row.Body,MaxLength=note ? 32000:500,BorderStyle=BorderStyle.None,ForeColor=Ui.Ink,AccessibleName=heading };
             text.SetBounds(12,12,352,panel.Height-24); Ui.Field(panel,text);
             var save=Ui.ActionButton("保存",316,dialog.ClientSize.Height-58,84,true);
             var cancel=Ui.ActionButton("取消",224,save.Top,84); cancel.DialogResult=DialogResult.Cancel;
@@ -361,7 +570,7 @@ partial class Memo : Sheet
             save.Click+=delegate {
                 string body=text.Text.Trim(); if(body=="") { text.Focus(); return; }
                 try {
-                    if(row==null) store.Add(DateTime.Today.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture),true,body);
+                    if(row==null) store.Add(day,note,body);
                     else store.Edit(row,body);
                     dialog.DialogResult=DialogResult.OK;
                 } catch(Exception ex) { Error(ex); }

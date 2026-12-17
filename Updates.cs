@@ -12,7 +12,7 @@ using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
-[assembly:AssemblyVersion("0.3.1.0")]
+[assembly:AssemblyVersion("0.4.0.0")]
 
 static class Updates
 {
@@ -177,9 +177,6 @@ partial class Memo
                                     notes.Text=Regex.Replace(body,@"(?m)^#{1,6} +|\*\*|`","").Replace("\n","\r\n");
                                     cancel.Text="稍后再说";
                                 }
-                            } else if(input.TextLength!=0 || (searching && draft.Length!=0)) {
-                                status.Text="请先处理输入框里的内容"; notes.Text="为避免重启时丢失草稿，请先保存或清空输入，再检查更新。";
-                                action.Visible=false; cancel.Left=302; cancel.Text="返回";
                             } else {
                                 progress.Style=ProgressBarStyle.Continuous; status.Text="正在下载并校验 "+release.tag_name;
                                 staging=Application.ExecutablePath+"."+Guid.NewGuid().ToString("N");

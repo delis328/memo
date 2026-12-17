@@ -49,6 +49,9 @@ static class Ui
             BackColor=primary ? Accent:Color.White, ForeColor=primary ? Color.White:Ink };
         b.SetBounds(left,top,width,36);
         b.FlatAppearance.BorderSize=0;
+        // Flat buttons otherwise draw a contrasting default edge when the form loses focus.
+        b.FlatAppearance.BorderColor=b.BackColor;
+        b.BackColorChanged+=delegate { b.FlatAppearance.BorderColor=b.BackColor; };
         Soften(b,primary ? 13:17);
         b.FlatAppearance.MouseOverBackColor=primary ? Color.FromArgb(18,89,82):Paper;
         b.FlatAppearance.MouseDownBackColor=primary ? Color.FromArgb(14,73,67):Leaf;

@@ -21,26 +21,157 @@ class Checks
         foreach(Control c in f.Controls) if(c is Button && c.Text==caption) return (Button)c;
         throw new Exception("Missing button: "+caption);
     }
-    static void Mouse(Form f,string action,int x,int y)
+    static void Mouse(Control f,string action,int x,int y)
     {
         typeof(Control).GetMethod("OnMouse"+action,System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic)
             .Invoke(f,new object[]{new MouseEventArgs(MouseButtons.Left,1,x,y,0)});
     }
     static void MouseForRow(ListBox list,int index,int offset)
     {
-        typeof(Control).GetMethod("OnMouseClick",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic)
-            .Invoke(list,new object[]{new MouseEventArgs(MouseButtons.Left,1,14,list.GetItemRectangle(index).Top+offset,0)});
+        var point=new IntPtr(((list.GetItemRectangle(index).Top+offset)<<16)|14);
+        SendMessage(list.Handle,0x201,new IntPtr(1),point);
+        SendMessage(list.Handle,0x202,IntPtr.Zero,point);
     }
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     static extern IntPtr SendMessage(IntPtr hwnd,int message,IntPtr buttons,IntPtr point);
-    static void Drag(ListBox list,int from,int to)
+    static void RightClick(ListBox list,int y,int releaseY=-1)
     {
-        int x=list.ClientSize.Width-16;
-        int y=list.GetItemRectangle(to).Bottom-27;
-        foreach(int msg in new[]{0x201,0x200,0x202}) {
-            int rowY=msg==0x201 ? list.GetItemRectangle(from).Bottom-27:y;
-            SendMessage(list.Handle,msg,new IntPtr(msg==0x202 ? 0:1),new IntPtr((rowY<<16)|x));
+        SendMessage(list.Handle,0x204,new IntPtr(2),new IntPtr((y<<16)|100));
+        SendMessage(list.Handle,0x205,IntPtr.Zero,new IntPtr(((releaseY<0 ? y:releaseY)<<16)|100));
+    }
+    static void CheckHover(ListBox list,int i,int y,bool highlighted)
+    {
+        SendMessage(list.Handle,y<0 ? 0x2a3:0x200,IntPtr.Zero,new IntPtr((y<<16)|90));
+        using(var image=new Bitmap(list.Width,list.Height)) {
+            list.DrawToBitmap(image,list.ClientRectangle);
+            var color=image.GetPixel(40,list.GetItemRectangle(i).Bottom-5);
+            Assert((color.ToArgb()==Ui.Leaf.ToArgb())==highlighted);
         }
+    }
+    static void CreateEntry(Memo f,string button,string value,string preview)
+    {
+        f.BeginInvoke(new Action(delegate {
+            var editor=Application.OpenForms[1];
+            var text=(TextBox)editor.ActiveControl;
+            Assert(text.ImeMode!=ImeMode.Disable && text.TextLength==0);
+            text.Text=value;
+            Capture(editor,preview);
+            ButtonFor(editor,"保存").PerformClick();
+        }));
+        ButtonFor(f,button).PerformClick();
+    }
+    static void Roll(Control wheel,int steps)
+    {
+        var pt=wheel.PointToScreen(new Point(wheel.Width/2,wheel.Height/2));
+        SendMessage(wheel.Handle,0x20a,new IntPtr((-120*steps)<<16),new IntPtr((pt.Y<<16)|(pt.X&65535)));
+    }
+    static void PickHistory(Memo f,DateTime day)
+    {
+        foreach(string name in new[]{"year","month","day"}) {
+            var wheel=f.Controls[name];
+            Assert(wheel.Visible && wheel.Top==ButtonFor(f,"历史").Top);
+            int target=name=="year" ? day.Year:name=="month" ? day.Month:day.Day;
+            int before;
+            while((before=Int32.Parse(wheel.Text))!=target) {
+                Roll(wheel,Math.Sign(target-before));
+                Assert(Math.Abs(target-Int32.Parse(wheel.Text))<Math.Abs(target-before));
+            }
+        }
+        Assert(Application.OpenForms.Count==1);
+    }
+    static void CheckSparseDates(Memo f,ListBox list)
+    {
+        var year=f.Controls["year"]; var month=f.Controls["month"]; var day=f.Controls["day"];
+        Assert(year.Text=="2022" && month.Text=="1" && day.Text=="3");
+        Roll(day,-1); Assert(day.Text=="1" && ((Entry)list.SelectedItem).Day=="2022-01-01");
+        Roll(day,1); Assert(day.Text=="3");
+        Roll(year,1); Assert(year.Text=="2023" && month.Text=="3" && day.Text=="7");
+        Roll(month,1); Assert(month.Text=="9" && day.Text=="5");
+        Roll(day,1); Assert(day.Text=="14" && ((Entry)list.SelectedItem).Day=="2023-09-14");
+        var lower=new IntPtr(((day.Height-6)<<16)|(day.Width-8));
+        SendMessage(day.Handle,0x201,new IntPtr(1),lower);
+        SendMessage(day.Handle,0x202,IntPtr.Zero,lower);
+        Assert(day.Text=="21" && ((Entry)list.SelectedItem).Day=="2023-09-21");
+        var upper=new IntPtr((3<<16)|20);
+        SendMessage(day.Handle,0x201,new IntPtr(1),upper);
+        Mouse(day,"Move",20,29);
+        SendMessage(day.Handle,0x202,IntPtr.Zero,new IntPtr((29<<16)|20));
+        Assert(day.Text=="14" && ((Entry)list.SelectedItem).Day=="2023-09-14");
+        Roll(month,-1); Roll(day,1); Assert(month.Text=="3" && day.Text=="7");
+    }
+    static void CheckPinnedTabs(Memo f)
+    {
+        var pin=(Button)f.Controls["pin"];
+        pin.PerformClick();
+        using(var outside=new Form { ShowInTaskbar=false,StartPosition=FormStartPosition.Manual,Location=new Point(-5000,0) }) {
+            foreach(string name in new[]{"历史","备忘","任务清单","prev","next","今天","search"}) {
+                var button=(Button)f.Controls[name] ?? ButtonFor(f,name);
+                f.Activate(); button.Focus();
+                if(name!="search" && name!="next") button.PerformClick();
+                Application.DoEvents();
+                outside.Show(); outside.Activate(); Application.DoEvents();
+                Assert(f.TopMost && !f.ContainsFocus);
+                if(name=="今天") Capture(f,"preview-inactive-today");
+                using(var image=new Bitmap(button.Width,button.Height)) {
+                    button.DrawToBitmap(image,button.ClientRectangle);
+                    foreach(int y in new[]{0,button.Height-1}) Assert(image.GetPixel(button.Width/2,y).R>=button.BackColor.R);
+                }
+            }
+        }
+        pin.PerformClick();
+        Console.WriteLine("Pinned inactive tabs passed");
+    }
+    static void CheckRowClicks(ListBox list,int x=90)
+    {
+        int bottom=list.GetItemRectangle(list.Items.Count-1).Bottom;
+        Assert(bottom+40<list.ClientSize.Height);
+        list.ClearSelected();
+        foreach(int y in new[]{bottom,bottom+40,bottom-27}) {
+            bool opened=false;
+            list.BeginInvoke(new Action(delegate {
+                if(Application.OpenForms.Count>1) { opened=true; Application.OpenForms[1].Close(); }
+            }));
+            var point=new IntPtr((y<<16)|x);
+            SendMessage(list.Handle,0x201,new IntPtr(1),point);
+            SendMessage(list.Handle,0x202,IntPtr.Zero,point);
+            Application.DoEvents();
+            Assert(opened==(y<bottom) && list.SelectedIndex==(y<bottom ? list.Items.Count-1:-1));
+        }
+        Console.WriteLine("Blank area ignored and row editor opened on content only");
+    }
+    static void Drag(ListBox list,int from,int to,bool hold=true,int x=90)
+    {
+        var start=new IntPtr(((list.GetItemRectangle(from).Bottom-27)<<16)|x);
+        var end=new IntPtr(((list.GetItemRectangle(to).Bottom-27)<<16)|x);
+        SendMessage(list.Handle,0x201,new IntPtr(1),start);
+        Assert(list.Cursor!=Cursors.SizeNS);
+        if(hold) {
+            Thread.Sleep(410); Application.DoEvents();
+            if(list.Cursor!=Cursors.SizeNS) throw new Exception("Long press did not start sorting");
+        }
+        SendMessage(list.Handle,0x200,new IntPtr(1),end);
+        if(hold && from==0 && to==2) Capture(list.FindForm(),"preview-drag");
+        bool opened=false;
+        list.BeginInvoke(new Action(delegate {
+            if(Application.OpenForms.Count>1) { opened=true; Application.OpenForms[1].Close(); }
+        }));
+        SendMessage(list.Handle,0x202,IntPtr.Zero,end);
+        Application.DoEvents();
+        Assert(!opened && list.Cursor==Cursors.Default);
+    }
+    static void CheckCancelledHold(ListBox list,bool sortable)
+    {
+        var point=new IntPtr(((list.GetItemRectangle(0).Bottom-27)<<16)|90);
+        SendMessage(list.Handle,0x201,new IntPtr(1),point);
+        Thread.Sleep(410); Application.DoEvents();
+        Assert((list.Cursor==Cursors.SizeNS)==sortable);
+        if(sortable) {
+            bool done=((Entry)list.Items[0]).Done;
+            RightClick(list,27);
+            Assert(((Entry)list.Items[0]).Done==done);
+        }
+        list.Capture=false; Application.DoEvents();
+        Assert(list.Cursor==Cursors.Default);
     }
     static void ChooseClose(Memo f,string option)
     {
@@ -70,7 +201,8 @@ class Checks
         ChooseClose(f,"取消"); Assert(f.Visible);
         ChooseClose(f,"最小化到托盘"); Assert(!f.Visible); f.RestoreSheet();
         ((Button)f.Controls["close"]).PerformClick(); Assert(!f.Visible); f.RestoreSheet();
-        field.Text="未提交的草稿";
+        foreach(Control c in f.Controls) if(c is Button && c.AccessibleName=="搜索全部记录") ((Button)c).PerformClick();
+        field.Text="搜索内容";
         f.Opacity=0;
         var work=Screen.PrimaryScreen.WorkingArea;
         f.Location=new Point(work.Left+70,work.Top+60);
@@ -94,7 +226,7 @@ class Checks
         int expected=Math.Min(badge.Top,work.Bottom-f.Height);
         Mouse(badge,"Down",20,20); Mouse(badge,"Up",20,20);
         Assert(f.Top==expected);
-        Assert(!badge.Visible && f.Visible && work.Contains(f.Bounds) && field.Text=="未提交的草稿");
+        Assert(!badge.Visible && f.Visible && work.Contains(f.Bounds) && field.Visible && field.Text=="搜索内容");
         foreach(Control c in f.Controls) if(c.AccessibleName=="最小化到托盘") ((Button)c).PerformClick();
         Assert(!f.Visible); f.RestoreSheet(); Assert(f.Visible);
         var menu=f.tray.ContextMenuStrip.Items;
@@ -172,6 +304,12 @@ class Checks
         string dir=Directory.CreateDirectory(path+"-settings").FullName;
         try {
             using(var s=new Store(path)) {
+                Assert(s.HistoryDays().Count==0);
+                using(var empty=new Memo(s,dir,dir)) {
+                    empty.ShowInTaskbar=false; empty.StartPosition=FormStartPosition.Manual; empty.Location=new Point(-4000,0); empty.Show();
+                    ButtonFor(empty,"历史").PerformClick();
+                    Assert(!empty.Controls["year"].Visible && !empty.Controls["day"].Visible);
+                }
                 s.Add(day,false,"核对本周的项目进度"); s.Add(day,false,"整理会议纪要，发给同事"); s.Add(day,false,"预约周五的会议室");
                 s.Toggle(s.Read(0,day,"",0)[1]);
                 s.Add("2020-01-02",true,"电话\r\nTest ' %_ 中文");
@@ -195,63 +333,141 @@ class Checks
                 Assert(Memo.DividerText("2025-12-30",new DateTime(2026,1,1))=="前天遗留");
                 using(var f=new Memo(s,dir,dir)) {
                     f.ShowInTaskbar=false; f.StartPosition=FormStartPosition.Manual; f.Location=new Point(-4000,0); f.Show(); Application.DoEvents();
+                    CheckPinnedTabs(f);
                     foreach(int w in new[]{464,600,452}) {
                         f.ClientSize=new Size(w,616); Application.DoEvents();
+                        var tasks=ButtonFor(f,"任务清单"); var notes=ButtonFor(f,"备忘"); var history=ButtonFor(f,"历史");
+                        Assert(tasks.Size==notes.Size && notes.Size==history.Size && tasks.Right<=notes.Left && notes.Right<=history.Left);
                         Capture(f,"preview"+w);
                     }
                     var field=(TextBox)f.Controls.Find("entry",true)[0];
+                    Assert(!field.Visible);
                     ListBox list=null;
                     foreach(Control c in f.Controls) if(c is ListBox) list=(ListBox)c;
-                    field.Text="跨日草稿";
+                    f.ClientSize=new Size(464,800);
+                    int bottom=list.GetItemRectangle(3).Bottom;
+                    CheckHover(list,3,bottom-27,true);
+                    Capture(f,"preview-hover");
+                    CheckHover(list,3,-1,false);
+                    CheckHover(list,3,bottom-1,true);
+                    CheckHover(list,3,bottom-55,false);
+                    CheckRowClicks(list);
+                    f.ClientSize=new Size(452,616);
                     f.AdvanceDate(DateTime.Today.AddDays(1));
-                    Assert(((Entry)list.Items[0]).Day==tomorrow && list.Items.Count==6 && field.Text=="跨日草稿");
+                    Assert(!f.Controls["next"].Enabled);
+                    Assert(((Entry)list.Items[0]).Day==tomorrow && list.Items.Count==6 && !field.Visible);
                     Assert(((Entry)list.Items[1]).Divider=="昨天遗留");
                     f.AdvanceDate(DateTime.Today.AddDays(2));
                     Assert(list.Items.Count==6 && ((Entry)list.Items[0]).Divider=="昨天遗留");
                     f.AdvanceDate(DateTime.Today);
                     Assert(list.GetItemHeight(3)==82 && list.GetItemHeight(0)==54);
+                    int taskY=list.GetItemRectangle(3).Bottom-27;
+                    RightClick(list,taskY-35); Assert(!s.DailyTasks(day)[3].Done);
+                    RightClick(list,taskY,list.GetItemRectangle(2).Bottom-27);
+                    Assert(!s.DailyTasks(day)[3].Done && !s.DailyTasks(day)[2].Done);
+                    RightClick(list,taskY); Assert(s.DailyTasks(day)[3].Done);
+                    RightClick(list,taskY); Assert(!s.DailyTasks(day)[3].Done);
                     MouseForRow(list,3,10); Assert(!s.DailyTasks(day)[3].Done);
                     MouseForRow(list,3,52); Assert(s.DailyTasks(day)[3].Done);
                     MouseForRow(list,3,52); Assert(!s.DailyTasks(day)[3].Done);
+                    CheckCancelledHold(list,true);
+                    Drag(list,0,0); Assert(!s.DailyTasks(day)[0].Done);
+                    Drag(list,0,2,false); Assert(s.DailyTasks(day)[0].Body.StartsWith("预约"));
                     Drag(list,0,2); Assert(s.DailyTasks(day)[2].Body.StartsWith("预约"));
                     Drag(list,2,3); Assert(s.DailyTasks(day)[2].Body.StartsWith("预约"));
                     Drag(list,2,0); Assert(s.DailyTasks(day)[0].Body.StartsWith("预约"));
                     Drag(list,0,1); Assert(s.DailyTasks(day)[1].Body.StartsWith("预约"));
-                    field.Text="新增任务";
-                    foreach(Control c in f.Controls) if(c is Button && c.Text=="添加") ((Button)c).PerformClick();
+                    var next=(Button)f.Controls["next"];
+                    Assert(!next.Enabled); next.PerformClick();
+                    Assert(((Entry)list.Items[0]).Day==day);
+                    ((Button)f.Controls["prev"]).PerformClick(); Assert(next.Enabled);
+                    CreateEntry(f,"添加任务","昨日检查","preview-yesterday");
+                    var added=s.Read(0,DateTime.Today.AddDays(-1).ToString("yyyy-MM-dd"),"",0)[0];
+                    Assert(added.Body=="昨日检查"); s.Delete(added);
+                    next.PerformClick(); Assert(!next.Enabled && ((Entry)list.Items[0]).Day==day);
+                    s.Add(tomorrow,false,"已有的明日记录");
+                    CreateEntry(f,"添加任务","新增任务","preview-new-task");
                     Assert(s.Read(0,day,"",0).Count==7);
                     foreach(Control c in f.Controls) if(c is Button && c.AccessibleName=="搜索全部记录") ((Button)c).PerformClick();
+                    Assert(field.Visible && field.Focused && field.ImeMode!=ImeMode.Disable);
+                    Capture(f,"preview-search-idle");
+                    Assert(!list.Visible && list.Items.Count==0);
+                    field.Text="   "; ButtonFor(f,"搜索").PerformClick();
+                    Assert(!list.Visible && list.Items.Count==0 && field.Focused);
                     field.Text="新增";
-                    foreach(Control c in f.Controls) if(c is Button && c.Text=="搜索") ((Button)c).PerformClick();
-                    foreach(Control c in f.Controls) if(c is ListBox) Assert(((ListBox)c).Items.Count==1);
+                    Assert(!list.Visible && list.Items.Count==0);
+                    ButtonFor(f,"搜索").PerformClick();
+                    Assert(list.Visible && list.Items.Count==1 && ((Entry)list.Items[0]).Body=="新增任务");
+                    CheckCancelledHold(list,false);
+                    RightClick(list,27); Assert(s.Read(4,day,"新增任务",0)[0].Done);
+                    RightClick(list,27); Assert(!((Entry)list.Items[0]).Done);
                     Capture(f,"preview-search");
+                    CheckRowClicks(list);
+                    field.Clear();
+                    Assert(!list.Visible && list.Items.Count==0);
                     ButtonFor(f,"历史").PerformClick();
-                    Capture(f,"history");
-                    ButtonFor(f,"备忘").PerformClick();
+                    RightClick(list,27); Assert(((Entry)list.Items[0]).Id=="");
+                    foreach(int w in new[]{600,464,452}) {
+                        f.ClientSize=new Size(w,616); Application.DoEvents();
+                        Assert(f.Controls["year"].Left>ButtonFor(f,"历史").Right && f.Controls["day"].Right==w-22);
+                        Capture(f,"history"+w);
+                    }
+                    CheckCancelledHold(list,false);
+                    int days=list.Items.Count;
+                    MouseForRow(list,0,27);
+                    Assert(((Entry)list.Items[0]).Id=="" && ((Entry)list.Items[1]).Day==tomorrow && list.Items.Count==days+2);
+                    RightClick(list,81); Assert(s.Read(0,tomorrow,"",0)[0].Done);
+                    RightClick(list,81); Assert(!s.Read(0,tomorrow,"",0)[0].Done);
+                    MouseForRow(list,0,27); Assert(list.Items.Count==days);
+                    Assert(f.Controls["day"].Text==DateTime.Today.AddDays(1).Day.ToString());
+                    PickHistory(f,DateTime.Today.AddDays(-2));
+                    Assert(((Entry)list.SelectedItem).Day==DateTime.Today.AddDays(-2).ToString("yyyy-MM-dd"));
+                    PickHistory(f,DateTime.Today);
+                    Assert(((Entry)list.SelectedItem).Day==day && list.Items.Count==days+4);
+                    Capture(f,"preview-history-open");
+                    ButtonFor(f,"备忘").PerformClick(); Assert(!f.Controls["year"].Visible);
                     foreach(Control c in f.Controls) if(c is ListBox) Assert(!c.Visible);
                     Capture(f,"preview-empty");
-                    field.Text="周五复盘：整理本周进度，列出下周优先事项。";
-                    f.BeginInvoke(new Action(delegate {
-                        var editor=Application.OpenForms[1];
-                        editor.BeginInvoke(new Action(delegate {
-                            Capture(editor,"preview-editor");
-                            ButtonFor(editor,"保存").PerformClick();
-                        }));
-                    }));
-                    ButtonFor(f,"写备忘").PerformClick();
+                    Assert(!field.Visible);
+                    CreateEntry(f,"写备忘","周五复盘：整理本周进度，列出下周优先事项。","preview-editor");
                     Assert(s.Read(1,day,"",0).Count==1);
+                    CheckRowClicks(list,14);
+                    Assert(!((Entry)list.Items[0]).Starred);
                     foreach(Control c in f.Controls) if(c is ListBox) Assert(c.Visible);
                     s.Add(day,true,"整理好的资料放在共享目录");
                     s.Add(day,true,"每周一上午十点例会");
                     ButtonFor(f,"备忘").PerformClick();
-                    MouseForRow(list,2,27);
+                    RightClick(list,list.GetItemRectangle(2).Bottom+20);
+                    Assert(!((Entry)list.Items[0]).Starred);
+                    RightClick(list,list.GetItemRectangle(2).Bottom-27);
+                    Assert(((Entry)list.Items[0]).Starred && ((Entry)list.Items[0]).Body.StartsWith("周五"));
+                    RightClick(list,27); Assert(!s.Read(1,day,"",0).Exists(e=>e.Starred));
+                    Console.WriteLine("Right-click task, search, star, undo and invalid targets passed");
+                    RightClick(list,list.GetItemRectangle(2).Bottom-27);
                     Assert(((Entry)list.Items[0]).Starred && ((Entry)list.Items[0]).Body.StartsWith("周五"));
                     Drag(list,0,1); Assert(((Entry)list.Items[0]).Starred);
-                    Drag(list,2,1); Assert(((Entry)list.Items[1]).Body.StartsWith("整理"));
+                    Drag(list,2,1,true,14); Assert(((Entry)list.Items[1]).Body.StartsWith("整理"));
+                    CheckHover(list,1,list.GetItemRectangle(1).Bottom-27,true);
                     Capture(f,"preview-notes");
-                    MouseForRow(list,0,27); Assert(!((Entry)list.Items[2]).Starred);
-                    MouseForRow(list,2,27);
+                    CheckHover(list,1,list.GetItemRectangle(2).Bottom+1,false);
+                    CheckRowClicks(list,14);
+                    RightClick(list,27); Assert(!((Entry)list.Items[2]).Starred);
+                    RightClick(list,list.GetItemRectangle(2).Bottom-27);
                     Assert(!s.Read(2,day,"",0).Exists(e=>e.Done));
+                    ButtonFor(f,"历史").PerformClick();
+                    MouseForRow(list,1,27);
+                    Assert(((Entry)list.Items[1]).Body=="任务 1 / 4     备忘 3");
+                    RightClick(list,list.GetItemRectangle(2).Bottom-27);
+                    Assert(((Entry)list.Items[1]).Body=="任务 2 / 4     备忘 3");
+                    RightClick(list,list.GetItemRectangle(2).Bottom-27);
+                    Assert(((Entry)list.Items[6]).Starred);
+                    RightClick(list,list.GetItemRectangle(6).Bottom-27);
+                    Assert(!((Entry)list.Items[6]).Starred);
+                    list.TopIndex=1;
+                    RightClick(list,list.GetItemRectangle(8).Bottom-27);
+                    Assert(((Entry)list.Items[6]).Starred && ((Entry)list.Items[6]).Body.StartsWith("周五"));
+                    Capture(f,"preview-history-mixed");
+                    ButtonFor(f,"备忘").PerformClick();
                     f.BeginInvoke(new Action(delegate {
                         var prompt=Application.OpenForms[1];
                         Capture(prompt,"preview-confirm");
@@ -284,6 +500,28 @@ class Checks
                 s.Run("BEGIN"); for(int i=0;i<10000;i++) s.Add("2020-01-02",false,"示例任务"+i); s.Run("COMMIT");
                 var t=Stopwatch.StartNew(); Assert(s.Read(4,day,"不存在",0).Count==0); Console.WriteLine("10k miss ms="+t.Elapsed.TotalMilliseconds);
                 Assert(s.Read(4,day,"示例",1).Count==81);
+                s.Run("BEGIN");
+                for(int i=0;i<85;i++) s.Add(new DateTime(2022,1,1).AddDays(i*2).ToString("yyyy-MM-dd"),true,"历史测试");
+                s.Add("2023-03-07",true,"跨月测试");
+                s.Add("2023-09-05",false,"断档测试");
+                s.Add("2023-09-14",true,"跨月测试");
+                s.Add("2023-09-21",true,"跨月测试");
+                var dates=s.HistoryDays();
+                Assert(dates.Count==94 && dates[0]==DateTime.Today.AddDays(1));
+                Assert(!dates.Contains(new DateTime(2022,1,2)) && dates.IndexOf(new DateTime(2022,1,3))>=Store.PageSize);
+                using(var f=new Memo(s,dir,dir)) {
+                    f.ShowInTaskbar=false; f.StartPosition=FormStartPosition.Manual; f.Location=new Point(-4000,0); f.Show();
+                    ButtonFor(f,"历史").PerformClick();
+                    PickHistory(f,new DateTime(2022,1,3));
+                    foreach(Control c in f.Controls) if(c is ListBox) {
+                        var list=(ListBox)c;
+                        Assert(((Entry)list.SelectedItem).Day=="2022-01-03" && ButtonFor(f,"上一页").Visible);
+                        Assert(((Entry)list.Items[list.SelectedIndex+1]).Body=="历史测试");
+                        CheckSparseDates(f,list);
+                    }
+                }
+                s.Run("ROLLBACK");
+                Console.WriteLine("History expansion, recorded dates and cross-page location passed");
             }
             using(var reopened=new Store(path)) {
                 var notes=reopened.Read(1,day,"",0);

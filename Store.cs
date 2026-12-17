@@ -100,6 +100,11 @@ sealed class Store : IDisposable
             select + "WHERE note=0 AND done=0 AND day<?1 UNION ALL " +
             select + "WHERE note=0 AND done=1 AND completed_day=?1 AND day<?1 ORDER BY day DESC,ordering DESC",day);
     }
+    internal List<DateTime> HistoryDays()
+    {
+        return Run("SELECT '',day,0,'',0,0,0 FROM items GROUP BY day ORDER BY day DESC")
+            .ConvertAll(row=>DateTime.ParseExact(row.Day,"yyyy-MM-dd",System.Globalization.CultureInfo.InvariantCulture));
+    }
     public List<Entry> Read(int tab, string day, string query, int page,string today=null)
     {
         string limit = " LIMIT 81 OFFSET " + (page * PageSize);

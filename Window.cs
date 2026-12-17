@@ -18,10 +18,9 @@ class Sheet : Form
         ResizeRedraw=true;
         Ui.Apply(this);
     }
-    protected static GraphicsPath Outline(int width,int height,int d)
+    protected static GraphicsPath Outline(int w,int h,int d)
     {
         var path=new GraphicsPath();
-        int w=width-1,h=height-1;
         path.AddArc(0,0,d,d,180,90); path.AddArc(w-d,0,d,d,270,90);
         path.AddArc(w-d,h-d,d,d,0,90); path.AddArc(0,h-d,d,d,90,90);
         path.CloseFigure(); return path;
@@ -44,7 +43,7 @@ class Sheet : Form
         base.OnPaint(e);
         if(Width<40 || Height<40) return;
         e.Graphics.SmoothingMode=SmoothingMode.AntiAlias;
-        using(var path=Outline(Width,Height,36)) using(var pen=new Pen(Color.FromArgb(198,216,207),2)) e.Graphics.DrawPath(pen,path);
+        using(var path=Outline(Width-1,Height-1,36)) using(var pen=new Pen(Color.FromArgb(153,180,169),1.5f)) e.Graphics.DrawPath(pen,path);
     }
     protected override void WndProc(ref Message m)
     {
