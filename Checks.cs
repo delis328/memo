@@ -16,6 +16,17 @@ class Checks
             b.Save(name+".png",System.Drawing.Imaging.ImageFormat.Png);
         }
     }
+    static void CheckHeading(Memo f,DateTime date,bool today=true)
+    {
+        var culture=System.Globalization.CultureInfo.GetCultureInfo("zh-CN");
+        string title=date.ToString(today || date.Year==DateTime.Today.Year ? "M月d日":"yyyy年M月d日",culture);
+        bool heading=false,weekday=false;
+        foreach(Control c in f.Controls) if(c is Label && c.Visible) {
+            heading|=c.Text==title;
+            weekday|=c.Text==date.ToString("dddd",culture);
+        }
+        if(!heading || !weekday) throw new Exception("Missing date or weekday");
+    }
     static Button ButtonFor(Form f,string caption)
     {
         foreach(Control c in f.Controls) if(c is Button && c.Text==caption) return (Button)c;
@@ -50,15 +61,26 @@ class Checks
     }
     static void CreateEntry(Memo f,string button,string value,string preview)
     {
+        bool multiline=false;
         f.BeginInvoke(new Action(delegate {
             var editor=Application.OpenForms[1];
             var text=(TextBox)editor.ActiveControl;
             Assert(text.ImeMode!=ImeMode.Disable && text.TextLength==0);
+            multiline=text.Multiline && text.AcceptsReturn && text.WordWrap && text.Height>=250 && editor.Width<=464;
             text.Text=value;
             Capture(editor,preview);
             ButtonFor(editor,"保存").PerformClick();
         }));
         ButtonFor(f,button).PerformClick();
+        Assert(multiline);
+    }
+    static void WaitUntil(Func<bool> ready)
+    {
+        var watch=Stopwatch.StartNew();
+        while(!ready()) {
+            if(watch.ElapsedMilliseconds>5000) throw new Exception("Timed out waiting for UI");
+            Application.DoEvents(); Thread.Sleep(5);
+        }
     }
     static void Roll(Control wheel,int steps)
     {
@@ -77,26 +99,32 @@ class Checks
                 Assert(Math.Abs(target-Int32.Parse(wheel.Text))<Math.Abs(target-before));
             }
         }
+        foreach(Control c in f.Controls) if(c is ListBox) WaitForDay((ListBox)c,day.ToString("yyyy-MM-dd"));
         Assert(Application.OpenForms.Count==1);
+    }
+    static void WaitForDay(ListBox list,string day)
+    {
+        WaitUntil(()=>list.SelectedItem!=null && ((Entry)list.SelectedItem).Day==day);
     }
     static void CheckSparseDates(Memo f,ListBox list)
     {
         var year=f.Controls["year"]; var month=f.Controls["month"]; var day=f.Controls["day"];
         Assert(year.Text=="2022" && month.Text=="1" && day.Text=="3");
-        Roll(day,-1); Assert(day.Text=="1" && ((Entry)list.SelectedItem).Day=="2022-01-01");
+        Roll(day,-1); Assert(day.Text=="1"); WaitForDay(list,"2022-01-01");
         Roll(day,1); Assert(day.Text=="3");
         Roll(year,1); Assert(year.Text=="2023" && month.Text=="3" && day.Text=="7");
         Roll(month,1); Assert(month.Text=="9" && day.Text=="5");
-        Roll(day,1); Assert(day.Text=="14" && ((Entry)list.SelectedItem).Day=="2023-09-14");
+        Assert(((Entry)list.SelectedItem).Day=="2022-01-01");
+        Roll(day,1); Assert(day.Text=="14"); WaitForDay(list,"2023-09-14");
         var lower=new IntPtr(((day.Height-6)<<16)|(day.Width-8));
         SendMessage(day.Handle,0x201,new IntPtr(1),lower);
         SendMessage(day.Handle,0x202,IntPtr.Zero,lower);
-        Assert(day.Text=="21" && ((Entry)list.SelectedItem).Day=="2023-09-21");
+        Assert(day.Text=="21"); WaitForDay(list,"2023-09-21");
         var upper=new IntPtr((3<<16)|20);
         SendMessage(day.Handle,0x201,new IntPtr(1),upper);
         Mouse(day,"Move",20,29);
         SendMessage(day.Handle,0x202,IntPtr.Zero,new IntPtr((29<<16)|20));
-        Assert(day.Text=="14" && ((Entry)list.SelectedItem).Day=="2023-09-14");
+        Assert(day.Text=="14"); WaitForDay(list,"2023-09-14");
         Roll(month,-1); Roll(day,1); Assert(month.Text=="3" && day.Text=="7");
     }
     static void CheckPinnedTabs(Memo f)
@@ -223,12 +251,21 @@ class Checks
         Assert(badge.Size==new Size(40,40));
         Mouse(badge,"Down",20,20); Mouse(badge,"Move",120,90); Mouse(badge,"Up",20,20);
         Assert(badge.Visible && !f.Visible && badge.Left==work.Left+100);
+        var original=badge.Location;
         int expected=Math.Min(badge.Top,work.Bottom-f.Height);
         Mouse(badge,"Down",20,20); Mouse(badge,"Up",20,20);
         Assert(f.Top==expected);
         Assert(!badge.Visible && f.Visible && work.Contains(f.Bounds) && field.Visible && field.Text=="搜索内容");
-        foreach(Control c in f.Controls) if(c.AccessibleName=="最小化到托盘") ((Button)c).PerformClick();
-        Assert(!f.Visible); f.RestoreSheet(); Assert(f.Visible);
+        var minimize=(Button)f.Controls["minimize"];
+        for(int i=0;i<2;i++) {
+            minimize.PerformClick();
+            if(f.Visible || !badge.Visible || badge.Location!=original) throw new Exception("Badge did not return to original position");
+            Mouse(badge,"Down",20,20); Mouse(badge,"Up",20,20);
+            Assert(f.Visible && !badge.Visible && field.Text=="搜索内容");
+        }
+        ((Button)f.Controls["close"]).PerformClick(); Assert(!f.Visible && !badge.Visible);
+        f.RestoreSheet(); minimize.PerformClick(); Assert(!f.Visible && !badge.Visible);
+        f.RestoreSheet(); Assert(f.Visible);
         var menu=f.tray.ContextMenuStrip.Items;
         Assert(menu["updates"].Text.Contains(Updates.Label));
         Assert(f.TopMost && ((ToolStripMenuItem)menu["pin"]).Checked); menu["pin"].PerformClick(); Assert(!f.TopMost && pin.AccessibleName=="窗口置顶");
@@ -244,7 +281,11 @@ class Checks
         menu["pin"].PerformClick(); Assert(f.TopMost && pin.AccessibleName=="取消置顶");
         var startup=(ToolStripMenuItem)menu["startup"];
         Assert(!startup.Checked); startup.PerformClick(); Assert(startup.Checked);
-        f.Hide(); f.tray.ContextMenuStrip.Items[0].PerformClick(); Assert(f.Visible);
+        Assert(menu.Count==6 && menu[0].Name=="pin" && menu[1].Name=="startup");
+        f.Hide();
+        var click=typeof(NotifyIcon).GetMethod("OnMouseClick",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic);
+        click.Invoke(f.tray,new object[]{new MouseEventArgs(MouseButtons.Right,1,0,0,0)}); Assert(!f.Visible);
+        click.Invoke(f.tray,new object[]{new MouseEventArgs(MouseButtons.Left,1,0,0,0)}); Assert(f.Visible);
         f.Hide(); f.tray.ContextMenuStrip.Items["exit"].PerformClick(); Assert(f.IsDisposed && badge.IsDisposed);
         Console.WriteLine("Edge, drag, restore, draft, maximize prevention and tray menu checks passed");
     }
@@ -298,6 +339,7 @@ class Checks
     }
     [STAThread] static void Main()
     {
+        Control.CheckForIllegalCrossThreadCalls=true;
         Application.EnableVisualStyles();
         CheckUpdates();
         string path=Path.GetTempFileName(), day=DateTime.Today.ToString("yyyy-MM-dd");
@@ -307,7 +349,44 @@ class Checks
                 Assert(s.HistoryDays().Count==0);
                 using(var empty=new Memo(s,dir,dir)) {
                     empty.ShowInTaskbar=false; empty.StartPosition=FormStartPosition.Manual; empty.Location=new Point(-4000,0); empty.Show();
-                    ButtonFor(empty,"历史").PerformClick();
+                    s.Run("BEGIN");
+                    string longTask="整理客服渠道、权限和姓名，核对每个账号的工号及所属部门，生成每日更新表格。";
+                    CreateEntry(empty,"添加任务",longTask,"preview-task-input");
+                    foreach(Control control in empty.Controls) if(control is ListBox) {
+                        var list=(ListBox)control;
+                        Assert(list.GetItemHeight(0)>54);
+                        Capture(empty,"preview-wrap");
+                        empty.Width=860; list.Update(); Assert(list.GetItemHeight(0)==54); empty.Width=464; list.Update();
+                        var original=list.Items[0];
+                        RightClick(list,20);
+                        if(original!=list.Items[0]) throw new Exception("Toggle rebuilt the task list");
+                        Assert(empty.Controls.ContainsKey("progress") && empty.Controls["progress"].Text.Contains("全部完成"));
+                        Capture(empty,"preview-complete");
+                        RightClick(list,45); Assert(empty.Controls["progress"].Text.Contains("0 / 1"));
+                        string lines="整理客户资料\r\n核对渠道和权限\r\n发送给负责人";
+                        CreateEntry(empty,"添加任务",lines,"preview-task-lines");
+                        Assert(((Entry)list.Items[0]).Body==lines && list.GetItemHeight(0)>74);
+                        ButtonFor(empty,"备忘").PerformClick();
+                        CreateEntry(empty,"写备忘",longTask+"\r\n整理后通知负责人。","preview-note-input");
+                        Assert(list.GetItemHeight(0)>74); Capture(empty,"preview-wrap-note");
+                        CreateEntry(empty,"写备忘",new string('测',500),"preview-long-note");
+                        Assert(list.GetItemHeight(0)>255);
+                        for(int i=0;i<30;i++) s.Add(day,true,new string('测',100)+i);
+                        ButtonFor(empty,"备忘").PerformClick();
+                        var below=(Entry)list.Items[20];
+                        Assert(below.MeasuredWidth==0);
+                        list.TopIndex=20; list.Update();
+                        Assert(below.MeasuredWidth>0 && list.GetItemHeight(20)>54);
+                        empty.Width=860; list.Update();
+                        int wide=list.GetItemHeight(20);
+                        empty.Width=464; list.Update();
+                        Assert(list.GetItemHeight(20)>wide);
+                        list.TopIndex=0; list.Update(); Assert(list.GetItemHeight(0)>54);
+                    }
+                    s.Run("ROLLBACK");
+                    empty.AdvanceDate(DateTime.Today.AddDays(1)); CheckHeading(empty,DateTime.Today.AddDays(1));
+                    empty.AdvanceDate(DateTime.Today);
+                    ButtonFor(empty,"历史").PerformClick(); CheckHeading(empty,DateTime.Today);
                     Assert(!empty.Controls["year"].Visible && !empty.Controls["day"].Visible);
                 }
                 s.Add(day,false,"核对本周的项目进度"); s.Add(day,false,"整理会议纪要，发给同事"); s.Add(day,false,"预约周五的会议室");
@@ -381,6 +460,10 @@ class Checks
                     Assert(!next.Enabled); next.PerformClick();
                     Assert(((Entry)list.Items[0]).Day==day);
                     ((Button)f.Controls["prev"]).PerformClick(); Assert(next.Enabled);
+                    foreach(string tab in new[]{"备忘","历史","任务清单"}) {
+                        ButtonFor(f,tab).PerformClick(); CheckHeading(f,DateTime.Today.AddDays(-1),false);
+                        Assert(next.Visible==(tab=="任务清单"));
+                    }
                     CreateEntry(f,"添加任务","昨日检查","preview-yesterday");
                     var added=s.Read(0,DateTime.Today.AddDays(-1).ToString("yyyy-MM-dd"),"",0)[0];
                     Assert(added.Body=="昨日检查"); s.Delete(added);
@@ -390,13 +473,19 @@ class Checks
                     Assert(s.Read(0,day,"",0).Count==7);
                     foreach(Control c in f.Controls) if(c is Button && c.AccessibleName=="搜索全部记录") ((Button)c).PerformClick();
                     Assert(field.Visible && field.Focused && field.ImeMode!=ImeMode.Disable);
+                    foreach(string name in new[]{"任务清单","备忘","历史"}) Assert(!ButtonFor(f,name).Visible);
+                    Assert(field.Parent.Top==ButtonFor(f,"任务清单").Top && ButtonFor(f,"搜索").Top==field.Parent.Top);
                     Capture(f,"preview-search-idle");
                     Assert(!list.Visible && list.Items.Count==0);
                     field.Text="   "; ButtonFor(f,"搜索").PerformClick();
                     Assert(!list.Visible && list.Items.Count==0 && field.Focused);
-                    field.Text="新增";
+                    field.Text="任务"; ButtonFor(f,"搜索").PerformClick();
+                    field.Clear(); Application.DoEvents();
                     Assert(!list.Visible && list.Items.Count==0);
+                    field.Text="交付"; ButtonFor(f,"搜索").PerformClick();
+                    field.Text="新增";
                     ButtonFor(f,"搜索").PerformClick();
+                    WaitUntil(()=>list.Visible);
                     Assert(list.Visible && list.Items.Count==1 && ((Entry)list.Items[0]).Body=="新增任务");
                     CheckCancelledHold(list,false);
                     RightClick(list,27); Assert(s.Read(4,day,"新增任务",0)[0].Done);
@@ -405,6 +494,11 @@ class Checks
                     CheckRowClicks(list);
                     field.Clear();
                     Assert(!list.Visible && list.Items.Count==0);
+                    field.Text="新增"; ButtonFor(f,"搜索").PerformClick();
+                    ((Button)f.Controls["search"]).PerformClick(); Application.DoEvents();
+                    Assert(list.Items.Count==7);
+                    foreach(string name in new[]{"任务清单","备忘","历史"}) Assert(ButtonFor(f,name).Visible);
+                    Assert(!field.Visible && ButtonFor(f,"任务清单").BackColor==Ui.Leaf);
                     ButtonFor(f,"历史").PerformClick();
                     RightClick(list,27); Assert(((Entry)list.Items[0]).Id=="");
                     foreach(int w in new[]{600,464,452}) {

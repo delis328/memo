@@ -1,12 +1,14 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Threading;
 
 class Entry
 {
     public string Id, Day, Body, Rank;
     public bool Note, Done, Starred;
     public string Divider;
+    public int MeasuredWidth,BodyHeight;
     public override string ToString() { return Body; }
 }
 
@@ -21,12 +23,19 @@ sealed class Store : IDisposable
     [DllImport(Lib)] static extern IntPtr sqlite3_errmsg16(IntPtr db);
     [DllImport(Lib)] static extern int sqlite3_finalize(IntPtr stmt);
     [DllImport(Lib)] static extern int sqlite3_close(IntPtr db);
+    [DllImport(Lib)] static extern void sqlite3_interrupt(IntPtr db);
+    [DllImport(Lib)] static extern int sqlite3_busy_timeout(IntPtr db,int milliseconds);
+    readonly string file;
     IntPtr db;
 
-    public Store(string file)
+    public Store(string file) : this(file,false) { }
+    Store(string file,bool reader)
     {
+        this.file=file;
         try {
             Check(sqlite3_open16(file, out db));
+            Check(sqlite3_busy_timeout(db,150));
+            if(reader) { Run("PRAGMA query_only=ON"); return; }
             Run("CREATE TABLE IF NOT EXISTS items(id INTEGER PRIMARY KEY, day TEXT NOT NULL, note INTEGER NOT NULL, body TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0)");
             if(Run("SELECT '', '', 0, '', 0,0,0 FROM pragma_table_info('items') WHERE name='starred'").Count==0) {
                 Run("BEGIN IMMEDIATE");
@@ -43,6 +52,15 @@ sealed class Store : IDisposable
             Run("CREATE INDEX IF NOT EXISTS by_day ON items(day, note)");
             Run("CREATE INDEX IF NOT EXISTS by_kind ON items(note, day)");
         } catch { Dispose(); throw; }
+    }
+    internal List<Entry> Search(string query,int page,CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        using(var reader=new Store(file,true))
+        using(token.Register(()=>sqlite3_interrupt(reader.db))) {
+            token.ThrowIfCancellationRequested();
+            return reader.Read(4,"",query,page);
+        }
     }
     public void Dispose() { if (db != IntPtr.Zero) sqlite3_close(db); db = IntPtr.Zero; }
     void Check(int code)

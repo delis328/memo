@@ -89,6 +89,7 @@ partial class Memo
     internal readonly NotifyIcon tray=new NotifyIcon();
     readonly ContextMenuStrip trayMenu=new ContextMenuStrip();
     Form badge;
+    bool returnToBadge;
     const int BadgeSize=40;
     void InitWindow(string dataDir,string startupDir)
     {
@@ -135,7 +136,14 @@ partial class Memo
             }
             g.Restore(state);
         };
-        var minimize=Btn("",Width-86,8,34,Hide,true);
+        var minimize=Btn("",Width-86,8,34,delegate {
+            if(returnToBadge) {
+                badge.Location=Fit(Screen.FromControl(badge).WorkingArea,badge.Size,badge.Location);
+                badge.Show();
+            }
+            Hide();
+        },true);
+        minimize.Name="minimize";
         var close=Btn("",Width-50,8,34,CloseFromButton,true); close.Name="close";
         minimize.AccessibleName="最小化到托盘";
         close.AccessibleName="关闭窗口";
@@ -144,8 +152,6 @@ partial class Memo
             e.Graphics.SmoothingMode=SmoothingMode.AntiAlias;
             using(var p=new Pen(Ui.Muted,1.5f)) { e.Graphics.DrawLine(p,12,12,22,22); e.Graphics.DrawLine(p,22,12,12,22); }
         };
-        trayMenu.Items.Add("显示日笺",null,delegate { RestoreSheet(); });
-        trayMenu.Items.Add(new ToolStripSeparator());
         trayMenu.Items.Add(pinItem);
         var startup=new ToolStripMenuItem("开机自启") { Name="startup", Enabled=!String.IsNullOrEmpty(startupDir) };
         string link=Path.Combine(startupDir,"DailyMemo-日笺.lnk");
@@ -178,9 +184,66 @@ partial class Memo
         trayMenu.Items.Add(new ToolStripSeparator());
         trayMenu.Items.Add("检查更新    "+Updates.Label,null,delegate { CheckUpdates(); }).Name="updates";
         trayMenu.Items.Add("退出日笺",null,delegate { if(Enabled) Close(); }).Name="exit";
+        if(!SystemInformation.HighContrast) {
+            var renderer=new TrayRenderer();
+            renderer.Apply(trayMenu);
+            renderer.Apply(behavior.DropDown);
+        }
         tray.Icon=Icon; tray.ContextMenuStrip=trayMenu;
         tray.MouseClick+=delegate(object s,MouseEventArgs e) { if(e.Button==MouseButtons.Left) RestoreSheet(); };
         Shown+=delegate { tray.Visible=true; };
+    }
+    sealed class TrayRenderer : ToolStripSystemRenderer
+    {
+        internal void Apply(ToolStripDropDown menu)
+        {
+            menu.Renderer=this; menu.Font=Ui.Body; menu.BackColor=Color.White; menu.ForeColor=Ui.Ink;
+            menu.Padding=new Padding(0,6,0,6);
+            foreach(ToolStripItem item in menu.Items)
+                if(item is ToolStripMenuItem) item.Padding=new Padding(4,7,10,7);
+            menu.SizeChanged+=delegate {
+                if(menu.Width<24 || menu.Height<24) return;
+                using(var path=Outline(menu.Width,menu.Height,22)) menu.Region=new Region(path);
+            };
+        }
+        protected override void OnRenderImageMargin(ToolStripRenderEventArgs e) { }
+        protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e)
+        {
+            e.Graphics.SmoothingMode=SmoothingMode.AntiAlias;
+            using(var path=Outline(e.ToolStrip.Width-1,e.ToolStrip.Height-1,22))
+            using(var pen=new Pen(Color.FromArgb(153,180,169))) e.Graphics.DrawPath(pen,path);
+        }
+        protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
+        {
+            if(!e.Item.Selected || !e.Item.Enabled) return;
+            var g=e.Graphics; var state=g.Save();
+            g.SmoothingMode=SmoothingMode.AntiAlias; g.TranslateTransform(4,1);
+            using(var path=Outline(e.ToolStrip.Width-8,e.Item.Height-2,16))
+            using(var brush=new SolidBrush(Ui.Leaf)) g.FillPath(brush,path);
+            g.Restore(state);
+        }
+        protected override void OnRenderItemCheck(ToolStripItemImageRenderEventArgs e)
+        {
+            int x=e.ImageRectangle.Left+e.ImageRectangle.Width/2,y=e.Item.Height/2;
+            e.Graphics.SmoothingMode=SmoothingMode.AntiAlias;
+            using(var pen=new Pen(Ui.Accent,2)) e.Graphics.DrawLines(pen,new[]{new Point(x-4,y),new Point(x-1,y+3),new Point(x+5,y-4)});
+        }
+        protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e)
+        {
+            using(var pen=new Pen(Color.FromArgb(217,228,221))) e.Graphics.DrawLine(pen,12,e.Item.Height/2,e.ToolStrip.Width-12,e.Item.Height/2);
+        }
+        protected override void OnRenderArrow(ToolStripArrowRenderEventArgs e)
+        {
+            int x=e.Item.Owner.Width-18,y=e.Item.Height/2;
+            e.Graphics.SmoothingMode=SmoothingMode.AntiAlias;
+            using(var pen=new Pen(Ui.Accent,1.5f)) e.Graphics.DrawLines(pen,new[]{new Point(x-2,y-4),new Point(x+2,y),new Point(x-2,y+4)});
+        }
+        protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
+        {
+            e.TextRectangle=new Rectangle(e.TextRectangle.X,0,e.TextRectangle.Width,e.Item.Height);
+            e.TextColor=!e.Item.Enabled ? Ui.Muted:e.Item.Selected ? Ui.Accent:Ui.Ink;
+            base.OnRenderItemText(e);
+        }
     }
     string closeFile;
     readonly ToolStripMenuItem exitChoice=new ToolStripMenuItem("退出程序");
@@ -211,9 +274,13 @@ partial class Memo
     {
         return Fit(area,size,new Point(icon.Left+(icon.Width-size.Width)/2,icon.Top));
     }
-    internal void RestoreSheet()
+    internal void RestoreSheet(bool fromBadge=false)
     {
         if(!Enabled) return;
+        if(!Visible) {
+            returnToBadge=fromBadge;
+            Controls["minimize"].AccessibleName=fromBadge ? "最小化到浮标":"最小化到托盘";
+        }
         if(badge!=null && badge.Visible) {
             var area=Screen.FromControl(badge).WorkingArea;
             Size=new Size(Math.Min(Width,area.Width),Math.Min(Height,area.Height));
@@ -263,7 +330,7 @@ partial class Memo
         badge.MouseUp+=delegate(object s,MouseEventArgs e) {
             if(e.Button!=MouseButtons.Left || !held) return;
             held=false; badge.Capture=false;
-            if(!dragging) RestoreSheet();
+            if(!dragging) RestoreSheet(true);
         };
         badge.FormClosing+=delegate(object s,FormClosingEventArgs e) {
             if(e.CloseReason==CloseReason.UserClosing) { e.Cancel=true; RestoreSheet(); }
