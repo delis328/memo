@@ -175,11 +175,24 @@ class Checks
         Assert(thumb.Visible && text.Text==body && text.ClientSize.Width==width);
         text.Text="短文"; Assert(!thumb.Visible); text.Text=body;
     }
+    static void CheckScrollEdge(ListBox list,int direction)
+    {
+        list.Update();
+        int top=list.TopIndex,invalidations=0;
+        InvalidateEventHandler count=delegate { invalidations++; };
+        list.Invalidated+=count;
+        try {
+            for(int i=0;i<10;i++) { Roll(list,direction); list.Update(); }
+        } finally { list.Invalidated-=count; }
+        if(list.TopIndex!=top || invalidations!=0)
+            throw new Exception("Wheel at boundary: top="+top+" direction="+direction+" invalidations="+invalidations);
+    }
     static void CheckScrollThumb(Form f,ListBox list)
     {
         var thumb=f.Controls["scrollThumb"];
         if(list.ClientSize.Width!=list.Width || thumb==null || thumb.Visible) throw new Exception("Persistent scrollbar");
         int width=list.ClientSize.Width;
+        CheckScrollEdge(list,-1);
         Capture(f,"preview-scroll-idle");
         Roll(list,1); list.Update();
         Assert(list.TopIndex>0 && thumb.Visible && thumb.Left>=list.Right && list.ClientSize.Width==width);
@@ -191,6 +204,7 @@ class Checks
         list.Update();
         int end=list.Items.Count-1;
         Assert(((Entry)list.Items[end]).MeasuredWidth>0 && list.GetItemRectangle(end).Top<list.Height);
+        CheckScrollEdge(list,1);
         SendMessage(thumb.Handle,0x200,new IntPtr(1),new IntPtr(((center-list.Height)<<16)|6));
         SendMessage(thumb.Handle,0x202,IntPtr.Zero,new IntPtr((center<<16)|6));
         Assert(list.TopIndex==0 && thumb.Top==list.Top);
@@ -505,6 +519,7 @@ class Checks
                     foreach(Control control in empty.Controls) if(control is ListBox) {
                         var list=(ListBox)control;
                         Assert(list.GetItemHeight(0)>54);
+                        CheckScrollEdge(list,1);
                         Capture(empty,"preview-wrap");
                         empty.Width=860; list.Update(); Assert(list.GetItemHeight(0)==54); empty.Width=464; list.Update();
                         var original=list.Items[0];

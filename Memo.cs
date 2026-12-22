@@ -30,6 +30,11 @@ partial class Memo : Sheet
     {
         internal int HotRow=-1;
         internal Action Scrolled;
+        internal RowList()
+        {
+            SetStyle(ControlStyles.UserPaint,true);
+            DoubleBuffered=true;
+        }
         int wheelDelta;
         protected override CreateParams CreateParams
         {
@@ -45,8 +50,13 @@ partial class Memo : Sheet
             int move=WheelLines(ref wheelDelta,delta,Math.Max(1,ClientSize.Height/54));
             if(move==0) return;
             int before=TopIndex;
-            TopIndex=Math.Max(0,Math.Min(Items.Count-1,before-move));
-            if(TopIndex!=before) Scrolled();
+            int target=Math.Max(0,Math.Min(Items.Count-1,before-move));
+            if(target==before) return;
+            if(target>before && Items.Count-before<=ClientSize.Height/54 &&
+                GetItemRectangle(Items.Count-1).Bottom<=ClientSize.Height) return;
+            TopIndex=target;
+            if(TopIndex==before) return;
+            Scrolled();
             var p=PointToClient(MousePosition);
             Highlight(ClientRectangle.Contains(p) ? RowAt(p):-1);
         }
@@ -67,6 +77,18 @@ partial class Memo : Sheet
             var bounds=GetItemRectangle(i);
             return bounds.Contains(p) && p.Y>=bounds.Top+(((Entry)Items[i]).Divider==null ? 0:28) ? i:-1;
         }
+        // Native ListBox painting bypasses WinForms double buffering. Reuse the row renderer
+        // on the buffered surface, including the background below the last item.
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            int selected=SelectedIndex;
+            for(int i=TopIndex;i>=0 && i<Items.Count;i++) {
+                var bounds=GetItemRectangle(i);
+                if(bounds.Top>=e.ClipRectangle.Bottom) break;
+                if(bounds.IntersectsWith(e.ClipRectangle))
+                    OnDrawItem(new DrawItemEventArgs(e.Graphics,Font,bounds,i,i==selected ? DrawItemState.Selected:DrawItemState.None));
+            }
+        }
         protected override void WndProc(ref Message m)
         {
             // The native list selects the nearest item even below the last row.
@@ -76,11 +98,14 @@ partial class Memo : Sheet
                 ScrollWheel(unchecked((short)(m.WParam.ToInt64()>>16)));
                 return;
             }
-            bool scroll=m.Msg==0x115 || m.Msg==0x100; // WM_VSCROLL, WM_KEYDOWN
+            bool setTop=m.Msg==0x197; // LB_SETTOPINDEX
+            bool scroll=setTop || m.Msg==0x115 || m.Msg==0x100; // WM_VSCROLL, WM_KEYDOWN
             int before=scroll ? TopIndex:0;
             base.WndProc(ref m);
-            if(m.Msg==0x197) Invalidate(); // LB_SETTOPINDEX can move rows without a paint.
-            if(scroll && TopIndex!=before && Items.Count>0) Scrolled();
+            if(scroll && TopIndex!=before && Items.Count>0) {
+                if(setTop) Invalidate(); // A programmatic move may not schedule a paint.
+                else Scrolled();
+            }
         }
     }
     static int WheelLines(ref int wheelDelta,int delta,int page)
