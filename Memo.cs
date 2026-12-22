@@ -29,6 +29,27 @@ partial class Memo : Sheet
     sealed class RowList : ListBox
     {
         internal int HotRow=-1;
+        internal Action Scrolled;
+        int wheelDelta;
+        protected override CreateParams CreateParams
+        {
+            get {
+                var cp=base.CreateParams;
+                cp.Style&=~0x200000; // WS_VSCROLL: keep the native list, not its scrollbar.
+                return cp;
+            }
+        }
+        internal void ScrollWheel(int delta)
+        {
+            if(Items.Count==0) return;
+            int move=WheelLines(ref wheelDelta,delta,Math.Max(1,ClientSize.Height/54));
+            if(move==0) return;
+            int before=TopIndex;
+            TopIndex=Math.Max(0,Math.Min(Items.Count-1,before-move));
+            if(TopIndex!=before) Scrolled();
+            var p=PointToClient(MousePosition);
+            Highlight(ClientRectangle.Contains(p) ? RowAt(p):-1);
+        }
         internal Action MeasureViewport;
         internal void Highlight(int index)
         {
@@ -51,13 +72,90 @@ partial class Memo : Sheet
             // The native list selects the nearest item even below the last row.
             if((m.Msg==0x201 || m.Msg==0x203) && RowAt(new Point(unchecked((int)m.LParam.ToInt64())))<0) return;
             if(m.Msg==0x0f && MeasureViewport!=null) MeasureViewport(); // WM_PAINT
-            base.WndProc(ref m);
-            if(m.Msg==0x115 || m.Msg==0x20a) { // WM_VSCROLL, WM_MOUSEWHEEL
-                var p=PointToClient(MousePosition);
-                Highlight(ClientRectangle.Contains(p) ? RowAt(p):-1);
+            if(m.Msg==0x20a) { // WM_MOUSEWHEEL
+                ScrollWheel(unchecked((short)(m.WParam.ToInt64()>>16)));
+                return;
             }
+            bool scroll=m.Msg==0x115 || m.Msg==0x100; // WM_VSCROLL, WM_KEYDOWN
+            int before=scroll ? TopIndex:0;
+            base.WndProc(ref m);
+            if(m.Msg==0x197) Invalidate(); // LB_SETTOPINDEX can move rows without a paint.
+            if(scroll && TopIndex!=before && Items.Count>0) Scrolled();
         }
     }
+    static int WheelLines(ref int wheelDelta,int delta,int page)
+    {
+        int lines=SystemInformation.MouseWheelScrollLines;
+        if(lines<0) lines=page;
+        wheelDelta+=delta*lines;
+        int move=wheelDelta/SystemInformation.MouseWheelScrollDelta;
+        wheelDelta%=SystemInformation.MouseWheelScrollDelta;
+        return move;
+    }
+    sealed class ScrollThumb : Panel
+    {
+        readonly System.Windows.Forms.Timer hideThumb=new System.Windows.Forms.Timer { Interval=850 };
+        readonly Control view;
+        internal ScrollThumb(Control view,Action<int> wheel,Action<double> seek,Action refresh)
+        {
+            this.view=view;
+            Name="scrollThumb"; Visible=false; Width=14;
+            view.Parent.Controls.Add(this);
+            view.SizeChanged+=delegate { Hide(); };
+            Disposed+=delegate { hideThumb.Dispose(); };
+            hideThumb.Tick+=delegate { hideThumb.Stop(); Hide(); };
+            Paint+=delegate(object sender,PaintEventArgs e) {
+                var g=e.Graphics; g.SmoothingMode=SmoothingMode.AntiAlias;
+                using(var pen=new Pen(Capture ? Ui.Accent:Color.FromArgb(131,167,154),4)) {
+                    pen.StartCap=pen.EndCap=LineCap.Round;
+                    g.DrawLine(pen,7,3,7,Height-3);
+                }
+            };
+            MouseWheel+=delegate(object sender,MouseEventArgs e) { wheel(e.Delta); };
+            int grab=-1;
+            MouseDown+=delegate(object sender,MouseEventArgs e) {
+                if(e.Button!=MouseButtons.Left) return;
+                grab=e.Y; Capture=true; hideThumb.Stop(); Invalidate();
+            };
+            MouseMove+=delegate(object sender,MouseEventArgs e) {
+                if(!Capture || grab<0) return;
+                int travel=view.Height-Height;
+                if(travel<=0) return;
+                int y=Math.Max(0,Math.Min(travel,Top-view.Top+e.Y-grab));
+                seek((double)y/travel);
+                Top=view.Top+y;
+            };
+            MouseUp+=delegate { Capture=false; };
+            MouseCaptureChanged+=delegate {
+                if(Capture) return;
+                grab=-1;
+                if(Visible) refresh();
+            };
+        }
+        internal void Position(int top,int last,int count)
+        {
+            hideThumb.Stop();
+            if(last<=0 || !view.Visible) { Hide(); return; }
+            int height=Math.Max(28,(int)((double)view.Height*(count-last)/count));
+            int offset=(int)Math.Round((double)(view.Height-height)*Math.Min(last,top)/last);
+            SetBounds(view.Right+1,view.Top+offset,Width,height);
+            Show(); Invalidate();
+            if(!Capture) hideThumb.Start();
+        }
+    }
+    readonly ScrollThumb thumb;
+    // Only a drag to the end needs exact heights for the as-yet unseen last viewport.
+    int LastTop(bool exact=false)
+    {
+        int i=list.Items.Count,remaining=list.Height;
+        while(i>0) {
+            remaining-=exact ? MeasureRow(i-1):list.GetItemHeight(i-1);
+            if(remaining<0) break;
+            i--;
+        }
+        return Math.Min(i,list.Items.Count-1);
+    }
+    void ShowThumb() { thumb.Position(list.TopIndex,LastTop(),list.Items.Count); }
     readonly Font bold, crossed;
     readonly System.Windows.Forms.Timer midnight=new System.Windows.Forms.Timer();
     DateTime date = DateTime.Today, currentDay=DateTime.Today;
@@ -200,8 +298,10 @@ partial class Memo : Sheet
                 return;
             }
             if(!list.Capture) { EndDrag(); return; }
+            int top=list.TopIndex;
             if(e.Y<10 && list.TopIndex>0) list.TopIndex--;
             if(e.Y>list.ClientSize.Height-10 && list.TopIndex+1<list.Items.Count) list.TopIndex++;
+            if(top!=list.TopIndex) ShowThumb();
             int target=DropTarget(e.Location);
             list.Cursor=target<0 ? Cursors.No:Cursors.SizeNS;
             if(target!=dragTo) { dragTo=target; list.Invalidate(); }
@@ -230,6 +330,8 @@ partial class Memo : Sheet
         newer=Btn("上一页",306,536,68,delegate { page--; LoadRows(); });
         older=Btn("下一页",374,536,68,delegate { page++; LoadRows(); });
         older.Anchor=newer.Anchor=AnchorStyles.Bottom|AnchorStyles.Right;
+        thumb=new ScrollThumb(list,list.ScrollWheel,fraction=>list.TopIndex=(int)Math.Round(fraction*LastTop(fraction==1)),ShowThumb);
+        list.Scrolled=ShowThumb;
         InitWindow(dataDir,startupDir);
         historyDelay.Tick+=delegate {
             historyDelay.Stop();
@@ -388,6 +490,7 @@ partial class Memo : Sheet
     void LoadRows(int top=0, int selected=-1,string focusDay=null)
     {
         historyDelay.Stop();
+        thumb.Hide();
         CancelSearch();
         bool tasks=!searching && tab==0, history=!searching && tab==2;
         UpdateHeading();
@@ -517,34 +620,32 @@ partial class Memo : Sheet
     }
     const int LB_SETITEMHEIGHT=0x1a0;
     [System.Runtime.InteropServices.DllImport("user32.dll",EntryPoint="SendMessageW")]
-    static extern IntPtr SetItemHeight(IntPtr handle,int message,int index,int height);
+    static extern IntPtr SendMessage(IntPtr handle,int message,int wParam,int lParam);
     const TextFormatFlags Wrap=TextFormatFlags.WordBreak|TextFormatFlags.NoPrefix|TextFormatFlags.TextBoxControl|TextFormatFlags.NoPadding;
     readonly int lineHeight=TextRenderer.MeasureText("日",Ui.Body,new Size(300,0),Wrap).Height;
     int BodyLeft(Entry row) { return (tab==2 && !searching ? 16:0)+(row.Note ? 10:36); }
-    int BodyWidth(Entry row) { return Math.Max(1,list.Width-SystemInformation.VerticalScrollBarWidth-BodyLeft(row)-8); }
+    int BodyWidth(Entry row) { return Math.Max(1,list.Width-BodyLeft(row)-8-(row.Pictures>0 ? 42:0)); }
+    int MeasureRow(int i)
+    {
+        var row=(Entry)list.Items[i];
+        if(row.Id=="") return 54;
+        int width=BodyWidth(row);
+        if(row.MeasuredWidth!=width) {
+            row.BodyHeight=TextRenderer.MeasureText(row.Body,Font,new Size(width,0),Wrap).Height;
+            row.MeasuredWidth=width;
+        }
+        int height=Math.Min(short.MaxValue,54+Math.Max(0,row.BodyHeight-lineHeight)+(row.Divider==null ? 0:28));
+        if(height!=list.GetItemHeight(i)) {
+            SendMessage(list.Handle,LB_SETITEMHEIGHT,i,height);
+            list.Invalidate();
+        }
+        return height;
+    }
     void MeasureVisible()
     {
         if(resizing || !list.IsHandleCreated || list.Items.Count==0) return;
-        bool changed=false;
         int remaining=list.ClientSize.Height;
-        for(int i=list.TopIndex;i>=0 && i<list.Items.Count && remaining>0;i++) {
-            var row=(Entry)list.Items[i];
-            int height=54;
-            if(row.Id!="") {
-                int width=BodyWidth(row);
-                if(row.MeasuredWidth!=width) {
-                    row.BodyHeight=TextRenderer.MeasureText(row.Body,Font,new Size(width,0),Wrap).Height;
-                    row.MeasuredWidth=width;
-                }
-                height=Math.Min(short.MaxValue,54+Math.Max(0,row.BodyHeight-lineHeight)+(row.Divider==null ? 0:28));
-                if(height!=list.GetItemHeight(i)) {
-                    SetItemHeight(list.Handle,LB_SETITEMHEIGHT,i,height);
-                    changed=true;
-                }
-            }
-            remaining-=height;
-        }
-        if(changed) list.Invalidate();
+        for(int i=list.TopIndex;i>=0 && i<list.Items.Count && remaining>0;i++) remaining-=MeasureRow(i);
     }
     void DrawRow(object sender,DrawItemEventArgs e)
     {
@@ -588,6 +689,16 @@ partial class Memo : Sheet
         if(e.Index==dragTo && dragTo!=dragFrom) {
             int y=dragTo>dragFrom ? r.Bottom-2:r.Top+1;
             using(var pen=new Pen(Ui.Accent,2)) g.DrawLine(pen,4,y,r.Right-5,y);
+        }
+        if(row.Pictures>0) {
+            var state=g.Save(); g.TranslateTransform(r.Right-42,r.Top+center-6); g.SmoothingMode=SmoothingMode.AntiAlias;
+            using(var pen=new Pen(Ui.Accent,1.4f)) using(var path=Outline(16,12,5)) {
+                g.DrawPath(pen,path); g.DrawEllipse(pen,3,2.5f,2,2);
+                g.DrawLines(pen,new[]{new Point(2,10),new Point(6,7),new Point(8,9),new Point(12,5),new Point(16,9)});
+            }
+            g.Restore(state);
+            TextRenderer.DrawText(g,row.Pictures.ToString(),Ui.Small,new Rectangle(r.Right-22,r.Top+center-10,14,20),Ui.Accent,
+                TextFormatFlags.VerticalCenter|TextFormatFlags.SingleLine|TextFormatFlags.NoPadding);
         }
         const TextFormatFlags flags=TextFormatFlags.VerticalCenter|TextFormatFlags.SingleLine|TextFormatFlags.EndEllipsis|TextFormatFlags.NoPrefix;
         if(!group) {
@@ -655,12 +766,54 @@ partial class Memo : Sheet
         if(!Ui.Prompt(Form.ActiveForm ?? this,row.Note ? "删除这条备忘？":"删除这项任务？","删除后无法恢复。",true)) return false;
         store.Delete(row); historyDays=null; return true;
     }
+    sealed class BodyTextBox : TextBox
+    {
+        const int EM_GETFIRSTVISIBLELINE=0xce, EM_GETLINECOUNT=0xba, EM_LINESCROLL=0xb6;
+        ScrollThumb thumb;
+        int wheelDelta,pageLines;
+        int FirstLine { get { return SendMessage(Handle,EM_GETFIRSTVISIBLELINE,0,0).ToInt32(); } }
+        int LineCount { get { return SendMessage(Handle,EM_GETLINECOUNT,0,0).ToInt32(); } }
+        internal void InitBody(string body)
+        {
+            // Measure once using the native edit's line spacing, not Font.Height.
+            Text="a\r\nb";
+            int spacing=Math.Max(1,GetPositionFromCharIndex(3).Y-GetPositionFromCharIndex(0).Y);
+            pageLines=Math.Max(1,(Height+spacing/2)/spacing);
+            Height=pageLines*spacing;
+            Top=(Parent.Height-Height)/2;
+            Text=body;
+            thumb=new ScrollThumb(this,ScrollWheel,Seek,ShowThumb);
+        }
+        void Seek(double fraction) { ScrollLines((int)Math.Round(fraction*(LineCount-pageLines))-FirstLine); }
+        void ScrollLines(int lines) { if(lines!=0) SendMessage(Handle,EM_LINESCROLL,0,lines); }
+        void ScrollWheel(int delta) { ScrollLines(-WheelLines(ref wheelDelta,delta,pageLines)); }
+        void ShowThumb()
+        {
+            int count=LineCount;
+            thumb.Position(FirstLine,count-pageLines,count);
+        }
+        protected override void WndProc(ref Message m)
+        {
+            if(m.Msg==0x20a) { // WM_MOUSEWHEEL without WS_VSCROLL
+                ScrollWheel(unchecked((short)(m.WParam.ToInt64()>>16)));
+                return;
+            }
+            base.WndProc(ref m);
+            // Reflected EN_VSCROLL also covers keyboard and selection scrolling.
+            if(m.Msg==0x2111 && (m.WParam.ToInt64()>>16)==0x602 && thumb!=null) ShowThumb();
+        }
+        protected override void OnTextChanged(EventArgs e)
+        {
+            base.OnTextChanged(e);
+            if(thumb!=null && thumb.Visible) ShowThumb();
+        }
+    }
     bool Editor(Entry row)
     {
         bool note=row==null ? tab==1:row.Note;
         string heading=(row==null ? "新建":"编辑")+(note ? "备忘":"任务");
         string day=row!=null ? row.Day : note ? Store.Today:Day;
-        using(var dialog=Ui.Dialog(heading,note ? 456:424)) {
+        using(var dialog=Ui.Dialog(heading,note ? 311:295)) {
             dialog.Width=464;
             int right=dialog.ClientSize.Width-24;
             var dateLabel=new Label { Text=day,
@@ -668,21 +821,33 @@ partial class Memo : Sheet
             dateLabel.SetBounds(right-160,18,160,28); dialog.Controls.Add(dateLabel);
             var panel=new Panel();
             panel.SetBounds(24,62,right-24,dialog.ClientSize.Height-142); dialog.Controls.Add(panel);
-            var text=new TextBox { Multiline=true,AcceptsReturn=true,WordWrap=true,ScrollBars=ScrollBars.Vertical,
-                Text=row==null ? "":row.Body,MaxLength=note ? 32000:500,BorderStyle=BorderStyle.None,ForeColor=Ui.Ink,AccessibleName=heading };
-            text.SetBounds(12,12,panel.Width-24,panel.Height-24); Ui.Field(panel,text);
+            var text=new BodyTextBox { Multiline=true,AcceptsReturn=true,WordWrap=true,
+                MaxLength=note ? 32000:500,BorderStyle=BorderStyle.None,ForeColor=Ui.Ink,AccessibleName=heading };
+            text.SetBounds(12,12,panel.Width-27,panel.Height-24);
+            Ui.Field(panel,text); text.InitBody(row==null ? "":row.Body);
             var save=Ui.ActionButton("保存",right-84,dialog.ClientSize.Height-58,84,true);
             var cancel=Ui.ActionButton("取消",save.Left-92,save.Top,84); cancel.DialogResult=DialogResult.Cancel;
             var remove=Ui.ActionButton("删除",12,save.Top,58); remove.ForeColor=Ui.Danger; remove.Visible=row!=null;
-            dialog.Controls.AddRange(new Control[]{save,cancel,remove}); dialog.CancelButton=cancel; dialog.AcceptButton=save;
+            var add=Ui.ActionButton("添加图片",row==null ? 12:82,save.Top,88); add.ForeColor=Ui.Accent;
+            var strip=new PictureStrip(store,dialog,add);
+            strip.SetBounds(24,panel.Bottom+10,panel.Width,64);
+            dialog.Controls.AddRange(new Control[]{save,cancel,remove,add,strip}); dialog.CancelButton=cancel; dialog.AcceptButton=save;
+            int height=dialog.Height;
+            Action layout=delegate {
+                dialog.Height=height+(strip.Items.Count==0 ? 0:78);
+                save.Top=cancel.Top=remove.Top=add.Top=dialog.Height-58;
+                if(dialog.Visible) dialog.Location=Fit(Screen.FromControl(dialog).WorkingArea,dialog.Size,dialog.Location);
+            };
+            strip.ControlAdded+=delegate { layout(); };
+            strip.ControlRemoved+=delegate { if(!dialog.Disposing) layout(); };
+            if(row!=null && row.Pictures>0) foreach(var picture in store.Pictures(row.Id)) strip.Add(picture);
             text.Select(text.TextLength,0);
             dialog.Shown+=delegate { text.Focus(); text.Select(text.TextLength,0); };
             remove.Click+=delegate { try { if(Remove(row)) dialog.DialogResult=DialogResult.OK; } catch(Exception ex) { Error(ex); } };
             save.Click+=delegate {
                 string body=text.Text.Trim(); if(body=="") { text.Focus(); return; }
                 try {
-                    if(row==null) store.Add(day,note,body);
-                    else store.Edit(row,body);
+                    store.Save(row,day,note,body,strip.Items,strip.Removed);
                     dialog.DialogResult=DialogResult.OK;
                 } catch(Exception ex) { Error(ex); }
             };

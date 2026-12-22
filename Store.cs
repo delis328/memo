@@ -8,7 +8,7 @@ class Entry
     public string Id, Day, Body, Rank;
     public bool Note, Done, Starred;
     public string Divider;
-    public int MeasuredWidth,BodyHeight;
+    public int MeasuredWidth,BodyHeight,Pictures;
     public override string ToString() { return Body; }
 }
 
@@ -18,6 +18,12 @@ sealed class Store : IDisposable
     [DllImport(Lib)] static extern int sqlite3_open16([MarshalAs(UnmanagedType.LPWStr)] string file, out IntPtr db);
     [DllImport(Lib)] static extern int sqlite3_prepare16_v2(IntPtr db, [MarshalAs(UnmanagedType.LPWStr)] string sql, int size, out IntPtr stmt, IntPtr tail);
     [DllImport(Lib)] static extern int sqlite3_bind_text16(IntPtr stmt, int index, [MarshalAs(UnmanagedType.LPWStr)] string value, int size, IntPtr destructor);
+    [DllImport(Lib)] static extern int sqlite3_bind_blob(IntPtr stmt,int index,byte[] value,int size,IntPtr destructor);
+    [DllImport(Lib)] static extern IntPtr sqlite3_column_blob(IntPtr stmt,int col);
+    [DllImport(Lib)] static extern int sqlite3_column_bytes(IntPtr stmt,int col);
+    [DllImport(Lib)] static extern int sqlite3_column_count(IntPtr stmt);
+    [DllImport(Lib)] static extern int sqlite3_column_int(IntPtr stmt,int col);
+    [DllImport(Lib)] static extern long sqlite3_last_insert_rowid(IntPtr db);
     [DllImport(Lib)] static extern int sqlite3_step(IntPtr stmt);
     [DllImport(Lib)] static extern IntPtr sqlite3_column_text16(IntPtr stmt, int col);
     [DllImport(Lib)] static extern IntPtr sqlite3_errmsg16(IntPtr db);
@@ -45,6 +51,10 @@ sealed class Store : IDisposable
             }
             if(Run("SELECT '', '', 0, '', 0,0,0 FROM pragma_table_info('items') WHERE name='position'").Count==0)
                 Run("ALTER TABLE items ADD COLUMN position INTEGER");
+            Run("CREATE TABLE IF NOT EXISTS attachments(id INTEGER PRIMARY KEY,item_id INTEGER NOT NULL,thumbnail BLOB NOT NULL,data BLOB NOT NULL)");
+            Run("CREATE INDEX IF NOT EXISTS by_item ON attachments(item_id)");
+            // Also clean up if a previous version deletes a record and SQLite reuses its id.
+            Run("CREATE TRIGGER IF NOT EXISTS delete_pictures AFTER DELETE ON items BEGIN DELETE FROM attachments WHERE item_id=old.id; END");
             Run("CREATE INDEX IF NOT EXISTS manual_order ON items(coalesce(position,id))");
             Run("CREATE INDEX IF NOT EXISTS open_tasks ON items(day) WHERE note=0 AND done=0");
             Run("CREATE INDEX IF NOT EXISTS completed_tasks ON items(completed_day) WHERE completed_day IS NOT NULL");
@@ -68,20 +78,67 @@ sealed class Store : IDisposable
         if (code != 0) throw new InvalidOperationException(Marshal.PtrToStringUni(sqlite3_errmsg16(db)));
     }
     static string Field(IntPtr stmt, int i) { return Marshal.PtrToStringUni(sqlite3_column_text16(stmt, i)); }
-    internal List<Entry> Run(string sql, params string[] args)
+    void Execute(string sql,Action<IntPtr> read,params object[] args)
     {
         IntPtr stmt;
-        Check(sqlite3_prepare16_v2(db, sql, -1, out stmt, IntPtr.Zero));
+        Check(sqlite3_prepare16_v2(db,sql,-1,out stmt,IntPtr.Zero));
         try {
-            for (int i = 0; i < args.Length; i++)
-                Check(sqlite3_bind_text16(stmt, i+1, args[i], -1, new IntPtr(-1)));
-            var rows = new List<Entry>();
+            for(int i=0;i<args.Length;i++) {
+                var bytes=args[i] as byte[];
+                if(bytes!=null) Check(sqlite3_bind_blob(stmt,i+1,bytes,bytes.Length,new IntPtr(-1)));
+                else Check(sqlite3_bind_text16(stmt,i+1,(string)args[i],-1,new IntPtr(-1)));
+            }
             int rc;
-            while ((rc = sqlite3_step(stmt)) == 100)
-                rows.Add(new Entry { Id = Field(stmt,0), Day = Field(stmt,1), Note = Field(stmt,2)=="1", Body = Field(stmt,3), Done = Field(stmt,4)=="1", Starred = Field(stmt,5)=="1", Rank = Field(stmt,6) });
-            if (rc != 101) Check(rc);
-            return rows;
+            while((rc=sqlite3_step(stmt))==100) read(stmt);
+            if(rc!=101) Check(rc);
         } finally { sqlite3_finalize(stmt); }
+    }
+    internal List<Entry> Run(string sql,params string[] args)
+    {
+        var rows=new List<Entry>();
+        Execute(sql,stmt=>rows.Add(new Entry { Id=Field(stmt,0), Day=Field(stmt,1), Note=Field(stmt,2)=="1", Body=Field(stmt,3),
+            Done=Field(stmt,4)=="1", Starred=Field(stmt,5)=="1", Rank=Field(stmt,6), Pictures=sqlite3_column_count(stmt)>7 ? sqlite3_column_int(stmt,7):0 }),args);
+        return rows;
+    }
+    static byte[] Blob(IntPtr stmt,int limit)
+    {
+        int length=sqlite3_column_bytes(stmt,0);
+        if(length<=0 || length>limit) return null;
+        var bytes=new byte[length];
+        Marshal.Copy(sqlite3_column_blob(stmt,0),bytes,0,length);
+        return bytes;
+    }
+    internal List<Picture> Pictures(string itemId)
+    {
+        var pictures=new List<Picture>();
+        Execute("SELECT thumbnail,id FROM attachments WHERE item_id=? ORDER BY id",stmt=>
+            pictures.Add(new Picture { Id=Field(stmt,1), Thumbnail=Blob(stmt,128*1024) }),itemId);
+        return pictures;
+    }
+    internal byte[] Original(string id)
+    {
+        byte[] data=null;
+        Execute("SELECT data FROM attachments WHERE id=?",stmt=>data=Blob(stmt,Picture.MaxBytes),id);
+        return data;
+    }
+    internal void Save(Entry row,string day,bool note,string body,IList<Picture> pictures,IList<string> removed)
+    {
+        if(pictures.Count>Picture.MaxCount) throw new ArgumentException("每条记录最多添加 5 张图片。");
+        bool changed=removed.Count!=0;
+        foreach(var picture in pictures) if(picture.Id==null) changed=true;
+        if(changed) Run("SAVEPOINT edit_record");
+        try {
+            if(row==null) Add(day,note,body); else Edit(row,body);
+            if(!changed) return;
+            string id=row==null ? sqlite3_last_insert_rowid(db).ToString():row.Id;
+            foreach(string old in removed) Run("DELETE FROM attachments WHERE item_id=? AND id=?",id,old);
+            foreach(var picture in pictures) if(picture.Id==null)
+                Execute("INSERT INTO attachments(item_id,thumbnail,data) VALUES(?,?,?)",null,id,picture.Thumbnail,picture.Data);
+            Run("RELEASE edit_record");
+        } catch {
+            if(changed) { Run("ROLLBACK TO edit_record"); Run("RELEASE edit_record"); }
+            throw;
+        }
     }
     public void Add(string day, bool note, string body)
     {
@@ -110,7 +167,7 @@ sealed class Store : IDisposable
         } catch { Run("ROLLBACK"); throw; }
     }
     public const int PageSize = 80;
-    const string select = "SELECT id,day,note,body,done,starred,coalesce(position,id) AS ordering FROM items ";
+    const string select = "SELECT id,day,note,body,done,starred,coalesce(position,id) AS ordering,(SELECT count(*) FROM attachments WHERE item_id=items.id) FROM items ";
     internal List<Entry> DailyTasks(string day)
     {
         // Keep a single original record. The three disjoint groups can use separate indexes.

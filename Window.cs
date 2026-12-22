@@ -200,7 +200,7 @@ partial class Memo
             menu.Renderer=this; menu.Font=Ui.Body; menu.BackColor=Color.White; menu.ForeColor=Ui.Ink;
             menu.Padding=new Padding(0,6,0,6);
             foreach(ToolStripItem item in menu.Items)
-                if(item is ToolStripMenuItem) item.Padding=new Padding(4,7,10,7);
+                if(item is ToolStripMenuItem) item.Padding=new Padding(0,7,0,7);
             menu.SizeChanged+=delegate {
                 if(menu.Width<24 || menu.Height<24) return;
                 using(var path=Outline(menu.Width,menu.Height,22)) menu.Region=new Region(path);

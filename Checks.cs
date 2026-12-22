@@ -59,16 +59,20 @@ class Checks
             Assert((color.ToArgb()==Ui.Leaf.ToArgb())==highlighted);
         }
     }
-    static void CreateEntry(Memo f,string button,string value,string preview)
+    static void CreateEntry(Memo f,string button,string value,string preview,bool checkScroll=false)
     {
         bool multiline=false;
         f.BeginInvoke(new Action(delegate {
             var editor=Application.OpenForms[1];
             var text=(TextBox)editor.ActiveControl;
             Assert(text.ImeMode!=ImeMode.Disable && text.TextLength==0);
-            multiline=text.Multiline && text.AcceptsReturn && text.WordWrap && text.Height>=250 && editor.Width<=464;
+            int height=button=="写备忘" ? 145:129;
+            multiline=text.Multiline && text.AcceptsReturn && text.WordWrap && Math.Abs(text.Height-height)<=12 && editor.Width<=464;
+            Assert(editor.Height==height+166 && text.ScrollBars==ScrollBars.None);
             text.Text=value;
             Capture(editor,preview);
+            if(checkScroll) CheckEditorScroll(editor,text);
+            else { Roll(text,1); Assert(!text.Parent.Controls["scrollThumb"].Visible); }
             ButtonFor(editor,"保存").PerformClick();
         }));
         ButtonFor(f,button).PerformClick();
@@ -148,6 +152,50 @@ class Checks
         }
         pin.PerformClick();
         Console.WriteLine("Pinned inactive tabs passed");
+    }
+    static void CheckEditorScroll(Form editor,TextBox text)
+    {
+        var thumb=text.Parent.Controls["scrollThumb"];
+        var body=text.Text;
+        int width=text.ClientSize.Width;
+        Func<int> first=()=>SendMessage(text.Handle,0xce,IntPtr.Zero,IntPtr.Zero).ToInt32();
+        int spacing=text.GetPositionFromCharIndex(text.GetFirstCharIndexFromLine(1)).Y-text.GetPositionFromCharIndex(0).Y;
+        Assert(!thumb.Visible && first()==0 && spacing>0 && text.Height%spacing==0);
+        Roll(text,1);
+        Assert(first()>0 && thumb.Visible && thumb.Left>=text.Right && thumb.Right<=text.Parent.Width);
+        Capture(editor,"preview-editor-scroll");
+        int start=first(),center=thumb.Height/2;
+        SendMessage(thumb.Handle,0x201,new IntPtr(1),new IntPtr((center<<16)|6));
+        SendMessage(thumb.Handle,0x200,new IntPtr(1),new IntPtr(((center+text.Height)<<16)|6));
+        SendMessage(thumb.Handle,0x202,IntPtr.Zero,new IntPtr((center<<16)|6));
+        Assert(first()>start && thumb.Bottom==text.Bottom && text.ClientSize.Width==width);
+        WaitUntil(()=>!thumb.Visible);
+        Capture(editor,"preview-editor-idle");
+        SendMessage(text.Handle,0x100,new IntPtr((int)Keys.PageUp),IntPtr.Zero);
+        Assert(thumb.Visible && text.Text==body && text.ClientSize.Width==width);
+        text.Text="短文"; Assert(!thumb.Visible); text.Text=body;
+    }
+    static void CheckScrollThumb(Form f,ListBox list)
+    {
+        var thumb=f.Controls["scrollThumb"];
+        if(list.ClientSize.Width!=list.Width || thumb==null || thumb.Visible) throw new Exception("Persistent scrollbar");
+        int width=list.ClientSize.Width;
+        Capture(f,"preview-scroll-idle");
+        Roll(list,1); list.Update();
+        Assert(list.TopIndex>0 && thumb.Visible && thumb.Left>=list.Right && list.ClientSize.Width==width);
+        Capture(f,"preview-scroll-active");
+        int top=thumb.Top,center=thumb.Height/2;
+        SendMessage(thumb.Handle,0x201,new IntPtr(1),new IntPtr((center<<16)|6));
+        SendMessage(thumb.Handle,0x200,new IntPtr(1),new IntPtr(((center+list.Height)<<16)|6));
+        Assert(thumb.Top>top && thumb.Bottom==list.Bottom);
+        list.Update();
+        int end=list.Items.Count-1;
+        Assert(((Entry)list.Items[end]).MeasuredWidth>0 && list.GetItemRectangle(end).Top<list.Height);
+        SendMessage(thumb.Handle,0x200,new IntPtr(1),new IntPtr(((center-list.Height)<<16)|6));
+        SendMessage(thumb.Handle,0x202,IntPtr.Zero,new IntPtr((center<<16)|6));
+        Assert(list.TopIndex==0 && thumb.Top==list.Top);
+        WaitUntil(()=>!thumb.Visible);
+        Assert(list.ClientSize.Width==width);
     }
     static void CheckRowClicks(ListBox list,int x=90)
     {
@@ -282,6 +330,13 @@ class Checks
         var startup=(ToolStripMenuItem)menu["startup"];
         Assert(!startup.Checked); startup.PerformClick(); Assert(startup.Checked);
         Assert(menu.Count==6 && menu[0].Name=="pin" && menu[1].Name=="startup");
+        var popup=f.tray.ContextMenuStrip;
+        var action=(ToolStripMenuItem)menu["closeAction"];
+        popup.Opacity=action.DropDown.Opacity=0;
+        popup.Show(Screen.PrimaryScreen.WorkingArea.Location);
+        action.ShowDropDown();
+        Assert(action.DropDown.Visible && Math.Abs(action.DropDown.Left-popup.Right)<=1);
+        popup.Close();
         f.Hide();
         var click=typeof(NotifyIcon).GetMethod("OnMouseClick",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic);
         click.Invoke(f.tray,new object[]{new MouseEventArgs(MouseButtons.Right,1,0,0,0)}); Assert(!f.Visible);
@@ -337,6 +392,100 @@ class Checks
         }
         Console.WriteLine("Release metadata, downgrade and integrity checks passed");
     }
+    static void CheckPictures(string path,string dir)
+    {
+        const string day="2020-01-01";
+        Picture first,second;
+        using(var b=new Bitmap(1280,720)) using(var g=Graphics.FromImage(b)) {
+            g.Clear(Ui.Paper); g.FillRectangle(Brushes.White,64,64,1152,592);
+            g.DrawString("本周进度   /   交付清单",Ui.Heading,Brushes.Teal,120,110);
+            for(int i=0;i<5;i++) g.FillRectangle(i%2==0 ? Brushes.Teal:Brushes.DarkSeaGreen,120,208+78*i,180+172*i,46);
+            first=Picture.FromImage(b);
+            g.Clear(Color.Bisque); g.FillEllipse(Brushes.Coral,410,130,460,460);
+            second=Picture.FromImage(b);
+        }
+        try { Picture.Import(new byte[]{1,2,3}); throw new Exception("Invalid image accepted"); } catch(InvalidDataException) {}
+        using(var s=new Store(path)) {
+            s.Save(null,day,false,"核对进度",new[]{first,second},new string[0]);
+            var task=s.DailyTasks(Store.Today)[0]; Assert(task.Pictures==2);
+            var pics=s.Pictures(task.Id); Assert(pics.Count==2 && pics[0].Data==null);
+            Assert(s.Read(3,day,"",0)[0].Pictures==2 && s.Search("进度",0,CancellationToken.None)[0].Pictures==2);
+            s.Run("CREATE TEMP TRIGGER fail BEFORE INSERT ON attachments BEGIN SELECT RAISE(ABORT,'test'); END");
+            try { s.Save(task,day,false,"失败",new[]{pics[1],first},new[]{pics[0].Id}); throw new Exception("Expected rollback"); }
+            catch(InvalidOperationException ex) { Assert(ex.Message=="test"); }
+            Assert(s.DailyTasks(Store.Today)[0].Body==task.Body && s.Pictures(task.Id).Count==2);
+            s.Run("DROP TRIGGER fail");
+            s.Save(task,day,false,task.Body,new[]{pics[1],first},new[]{pics[0].Id});
+            Assert(s.Pictures(task.Id).Count==2 && s.Original(pics[0].Id)==null);
+        }
+        using(var s=new Store(path)) using(var f=new Memo(s,dir,dir)) {
+            f.ShowInTaskbar=false; f.StartPosition=FormStartPosition.Manual; f.Location=new Point(-4000,0); f.Show();
+            var task=s.DailyTasks(Store.Today)[0]; var pics=s.Pictures(task.Id);
+            Assert(Convert.ToBase64String(s.Original(pics[0].Id))==Convert.ToBase64String(second.Data));
+            Assert(Convert.ToBase64String(s.Original(pics[1].Id))==Convert.ToBase64String(first.Data));
+            Capture(f,"preview-picture-task");
+            f.BeginInvoke(new Action(delegate {
+                var editor=Application.OpenForms[1]; var strip=(PictureStrip)editor.Controls["pictures"];
+                int height=editor.Height;
+                var file=Path.Combine(dir,"sample.png");
+                try {
+                    File.WriteAllBytes(file,first.Data);
+                    strip.ImportFiles(new DataObject(DataFormats.FileDrop,new[]{file}));
+                } finally { File.Delete(file); }
+                using(var bitmap=new Bitmap(80,130)) strip.ImportFiles(new DataObject(DataFormats.Bitmap,bitmap));
+                strip.Add(first); strip.Add(second);
+                strip.Add(new Picture { Thumbnail=new byte[]{0,1} });
+                Assert(editor.Height>height && strip.Controls.Count==5 && strip.Controls[4].Right<=strip.Width && !ButtonFor(editor,"添加图片").Enabled);
+                Assert(strip.Controls[4].Text=="无预览");
+                Capture(editor,"preview-picture-limit");
+                try { strip.Add(first); throw new Exception("Picture limit exceeded"); } catch(InvalidDataException) {}
+                for(int i=0;i<5;i++) ((Button)strip.Controls[0].Controls[0]).PerformClick();
+                Assert(!strip.Visible && editor.Height==height && ButtonFor(editor,"添加图片").Enabled);
+                ButtonFor(editor,"取消").PerformClick();
+            }));
+            ButtonFor(f,"添加任务").PerformClick();
+            Assert(s.DailyTasks(Store.Today).Count==1);
+            ButtonFor(f,"备忘").PerformClick();
+            f.BeginInvoke(new Action(delegate {
+                var editor=Application.OpenForms[1]; ((TextBox)editor.ActiveControl).Text="周会资料：核对各项交付进度，更新下周计划。";
+                var strip=(PictureStrip)editor.Controls["pictures"];
+                strip.Add(first); strip.Add(second); Capture(editor,"preview-pictures");
+                ButtonFor(editor,"保存").PerformClick();
+            }));
+            ButtonFor(f,"写备忘").PerformClick();
+            foreach(Control c in f.Controls) if(c is ListBox) {
+                var list=(ListBox)c; RightClick(list,15); f.Width=452; list.Update();
+                var note=(Entry)list.Items[0]; Assert(note.Pictures==2 && note.Starred);
+                Capture(f,"preview-picture-note");
+                foreach(string action in new[]{"取消","保存"}) {
+                    f.BeginInvoke(new Action(delegate {
+                        var editor=Application.OpenForms[1]; var strip=(PictureStrip)editor.Controls["pictures"];
+                        if(action=="取消") {
+                            editor.BeginInvoke(new Action(delegate {
+                                var preview=Application.OpenForms[2]; ButtonFor(preview,"＋").PerformClick();
+                                Capture(preview,"preview-picture-zoom"); ButtonFor(preview,"关闭").PerformClick();
+                            }));
+                            ((Button)strip.Controls[0]).PerformClick(); strip.Add(first);
+                        }
+                        ((Button)strip.Controls[0].Controls[0]).PerformClick();
+                        ButtonFor(editor,action).PerformClick();
+                    }));
+                    MouseForRow(list,0,16);
+                    Assert(s.Pictures(note.Id).Count==(action=="取消" ? 2:1));
+                    Assert(Convert.ToBase64String(s.Original(s.Pictures(note.Id)[0].Id))==Convert.ToBase64String(action=="取消" ? first.Data:second.Data));
+                }
+                s.Delete(note); Assert(s.Pictures(note.Id).Count==0 && s.Pictures(task.Id).Count==2);
+            }
+            s.Delete(task); Assert(s.Pictures(task.Id).Count==0);
+            s.Run("BEGIN");
+            for(int i=0;i<1000;i++) s.Save(null,day,false,"进度"+i,new[]{first},new string[0]);
+            var timer=Stopwatch.StartNew(); var rows=s.DailyTasks(Store.Today); timer.Stop();
+            Assert(rows.Count==1000 && rows.TrueForAll(row=>row.Pictures==1));
+            Console.WriteLine("1k tasks with picture counts ms="+timer.Elapsed.TotalMilliseconds);
+            s.Run("ROLLBACK");
+        }
+        Console.WriteLine("Picture drafts, preview, persistence, carry, search, rollback and removal passed");
+    }
     [STAThread] static void Main()
     {
         Control.CheckForIllegalCrossThreadCalls=true;
@@ -345,6 +494,7 @@ class Checks
         string path=Path.GetTempFileName(), day=DateTime.Today.ToString("yyyy-MM-dd");
         string dir=Directory.CreateDirectory(path+"-settings").FullName;
         try {
+            CheckPictures(path,dir);
             using(var s=new Store(path)) {
                 Assert(s.HistoryDays().Count==0);
                 using(var empty=new Memo(s,dir,dir)) {
@@ -369,10 +519,18 @@ class Checks
                         ButtonFor(empty,"备忘").PerformClick();
                         CreateEntry(empty,"写备忘",longTask+"\r\n整理后通知负责人。","preview-note-input");
                         Assert(list.GetItemHeight(0)>74); Capture(empty,"preview-wrap-note");
-                        CreateEntry(empty,"写备忘",new string('测',500),"preview-long-note");
+                        CreateEntry(empty,"写备忘",new string('测',500),"preview-long-note",true);
                         Assert(list.GetItemHeight(0)>255);
+                        empty.BeginInvoke(new Action(delegate {
+                            var editor=Application.OpenForms[1];
+                            var text=(TextBox)editor.ActiveControl;
+                            Assert(text.TextLength==500 && !text.Parent.Controls["scrollThumb"].Visible);
+                            ButtonFor(editor,"取消").PerformClick();
+                        }));
+                        MouseForRow(list,0,16);
                         for(int i=0;i<30;i++) s.Add(day,true,new string('测',100)+i);
                         ButtonFor(empty,"备忘").PerformClick();
+                        CheckScrollThumb(empty,list);
                         var below=(Entry)list.Items[20];
                         Assert(below.MeasuredWidth==0);
                         list.TopIndex=20; list.Update();
